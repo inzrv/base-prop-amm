@@ -1,24 +1,16 @@
-# Preliminary architecture
+# Architecture
 
-Status: initial project structure. The responsibilities below are tentative;
-specific interfaces and technologies have not been selected yet.
-
-## Components
+Proposed boundaries; interfaces and stack are undecided.
 
 | Component | Proposed responsibility |
 | --- | --- |
-| Contracts | Hold and account for funds, execute swaps, and enforce limits |
-| Off-chain code | Ingest external data, calculate prices and parameters, and submit updates |
-| Research | Evaluate quoting models, inventory behavior, and strategy performance |
-| Integration tests | Verify the complete flow from parameter updates to swaps |
+| Contracts | Custody, balance accounting, swap execution, limits |
+| Off-chain code | Market data, quote calculation, parameter updates |
 
-## Open questions
+## Open decisions
 
-- Which trading pair and reference price source should the first prototype use?
-- How are quotes, spreads, and inventory adjustments calculated?
-- Which calculations run in contracts and which run off-chain?
-- How are quoting parameters delivered to contracts, and how is their freshness checked?
-- Which limits apply when prices are stale, updates fail, or inventory is depleted?
-- Which languages and tools are needed for implementation and testing?
-
-Record decisions here as they are made, including the reasons for each choice.
+- Initial token pair, reference price source, inventory limits.
+- Quote model, spread, inventory adjustment.
+- On-chain versus off-chain calculations; parameter delivery and freshness checks.
+- Behavior under stale prices, failed updates, or depleted inventory.
+- Languages, frameworks, testing tools.

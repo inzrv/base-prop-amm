@@ -1,0 +1,4 @@
+# Source files are mounted at runtime; only the image definition is needed.
+**
+!Dockerfile
+!.dockerignore

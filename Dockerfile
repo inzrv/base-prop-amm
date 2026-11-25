@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1
+FROM debian:trixie-20261123-slim
+
+ARG DEV_UID=1000
+ARG DEV_GID=1000
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        curl \
+        git \
+        less \
+        libstdc++6 \
+        openssh-client \
+        procps \
+        ripgrep \
+        unzip \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid "${DEV_GID}" dev \
+    && useradd --uid "${DEV_UID}" --gid "${DEV_GID}" \
+        --create-home --shell /bin/bash dev \
+    && install -d -o dev -g dev \
+        /home/dev/.cache \
+        /workspace/base-prop-amm \
+        /workspace/base-prop-amm/build
+
+ENV LANG=C.UTF-8 \
+    XDG_CACHE_HOME=/home/dev/.cache
+
+WORKDIR /workspace/base-prop-amm
+USER dev
+
+CMD ["sleep", "infinity"]

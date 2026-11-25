@@ -1,27 +1,20 @@
 # base-prop-amm
 
-Research and development of a proprietary AMM on Base.
+Proprietary AMM research and development on Base.
 
-The repository currently contains the initial project structure. The quoting
-model, contract architecture, and off-chain stack have not been selected yet.
-There is no executable code or build workflow at this stage.
+Status: scaffold and development container. The quoting model and implementation
+stack are undecided.
 
-## Structure
+See [development](docs/development.md) for container commands and storage,
+and [architecture](docs/architecture.md) for open design decisions.
+
+## Layout
 
 | Directory | Purpose |
 | --- | --- |
-| [`contracts/`](contracts/README.md) | Smart contracts and their local tests |
-| [`offchain/`](offchain/README.md) | Market data ingestion, quote calculation, and contract interaction |
-| [`research/`](research/README.md) | Mathematical models, experiments, and research findings |
-| [`tests/`](tests/README.md) | Integration scenarios across components |
-| [`scripts/`](scripts/README.md) | Development and operational utilities |
-| [`docs/`](docs/architecture.md) | System documentation and design decisions |
-
-## Getting started
-
-1. Define the first trading scenario: token pair, price source, and inventory limits.
-2. Choose a quoting model and define the boundary between on-chain and off-chain logic.
-3. Select development tools and implement a minimal end-to-end scenario with tests.
-
-See [`docs/architecture.md`](docs/architecture.md) for preliminary component
-boundaries and open questions.
+| [`contracts/`](contracts/README.md) | On-chain code and tests |
+| [`offchain/`](offchain/README.md) | Market data, quoting, inventory controls, contract updates |
+| [`research/`](research/README.md) | Models, experiments, findings |
+| [`tests/`](tests/README.md) | Cross-component tests |
+| [`scripts/`](scripts/README.md) | Development utilities |
+| `docs/` | Design and development notes |

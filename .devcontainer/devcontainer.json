@@ -1,0 +1,10 @@
+{
+  "name": "base-prop-amm",
+  "dockerComposeFile": "../compose.yaml",
+  "service": "dev",
+  "workspaceFolder": "/workspace/base-prop-amm",
+  "remoteUser": "dev",
+  "updateRemoteUserUID": false,
+  "overrideCommand": false,
+  "shutdownAction": "stopCompose"
+}

@@ -1,0 +1,23 @@
+services:
+  dev:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        DEV_UID: ${DEV_UID:-1000}
+        DEV_GID: ${DEV_GID:-1000}
+    init: true
+    volumes:
+      - type: bind
+        source: .
+        target: /workspace/base-prop-amm
+      - type: volume
+        source: dev-cache
+        target: /home/dev/.cache
+      - type: volume
+        source: dev-build
+        target: /workspace/base-prop-amm/build
+
+volumes:
+  dev-cache:
+  dev-build:
