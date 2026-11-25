@@ -1,0 +1,30 @@
+# Local editor and operating system files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local configuration and logs
+.env
+.env.*
+!.env.example
+*.log
+
+# Generated build output
+build/
+out/
+coverage/
+/contracts/cache/
+/contracts/broadcast/
+
+# Local research environments and generated results
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+/research/data/
+/research/output/
