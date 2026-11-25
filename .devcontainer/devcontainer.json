@@ -2,6 +2,7 @@
   "name": "base-prop-amm",
   "dockerComposeFile": "../compose.yaml",
   "service": "dev",
+  "runServices": ["dev", "anvil"],
   "workspaceFolder": "/workspace/base-prop-amm",
   "remoteUser": "dev",
   "updateRemoteUserUID": false,

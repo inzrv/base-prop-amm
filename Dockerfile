@@ -10,6 +10,7 @@ RUN apt-get update \
         ca-certificates \
         curl \
         git \
+        jq \
         less \
         libstdc++6 \
         openssh-client \

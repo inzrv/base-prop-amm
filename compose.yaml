@@ -7,6 +7,8 @@ services:
         DEV_UID: ${DEV_UID:-1000}
         DEV_GID: ${DEV_GID:-1000}
     init: true
+    environment:
+      ANVIL_RPC_URL: http://anvil:8545
     volumes:
       - type: bind
         source: .
@@ -17,6 +19,28 @@ services:
       - type: volume
         source: dev-build
         target: /workspace/base-prop-amm/build
+
+  anvil:
+    image: ghcr.io/foundry-rs/foundry:v1.10.0@sha256:03ca6dc0accb53b6f67278b5a1c70bef984d5a2a2bcb197298c3b6f3b929c798
+    init: true
+    entrypoint: ["sh", "/usr/local/bin/start-anvil.sh"]
+    environment:
+      BASE_RPC_URL: ${BASE_RPC_URL:-https://mainnet.base.org}
+      BASE_FORK_BLOCK: ${BASE_FORK_BLOCK:-}
+      BASE_HARDFORK: ${BASE_HARDFORK:-base:Denim}
+    volumes:
+      - type: bind
+        source: ./scripts/anvil/start.sh
+        target: /usr/local/bin/start-anvil.sh
+        read_only: true
+    ports:
+      - "127.0.0.1:${ANVIL_PORT:-8545}:8545"
+    healthcheck:
+      test: ["CMD", "cast", "block-number", "--rpc-url", "http://127.0.0.1:8545"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
 
 volumes:
   dev-cache:

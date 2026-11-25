@@ -5,17 +5,51 @@ The `dev` service runs Debian as user `dev`; language toolchains are not install
 
 ## Run
 
-From the repository root:
+Run Compose commands on the host, from the repository root:
 
 ```sh
-docker compose up -d --build dev
+docker compose up -d --build --wait
 docker compose exec dev bash
 ```
 
 - `docker compose down`: remove containers and keep volumes.
 - `docker compose config --quiet`: validate configuration.
 - VS Code: **Dev Containers: Reopen in Container**; after Dockerfile changes,
-  **Dev Containers: Rebuild Container**. Closing the container window stops the service.
+  **Dev Containers: Rebuild Container**. Both services start; closing the container
+  window stops them.
+
+## Local Base fork
+
+The `anvil` service uses Foundry v1.10.0, pinned by image digest. It forks the latest
+Base mainnet block at startup through `https://mainnet.base.org`. Transactions and
+deployed contracts affect only the local fork. Restarting Anvil discards local changes.
+
+Compose runs `scripts/anvil/start.sh` inside `anvil` and supplies `BASE_RPC_URL`.
+The `dev` container only connects to its RPC; it does not include the Anvil binary.
+
+| Client | RPC URL |
+| --- | --- |
+| `dev` container | `http://anvil:8545` (`ANVIL_RPC_URL`) |
+| Host | `http://127.0.0.1:8545` |
+
+Copy `.env.example` to `.env` to override the upstream `BASE_RPC_URL`, pin
+`BASE_FORK_BLOCK`, or change the host `ANVIL_PORT`. The public RPC is rate-limited;
+historical forks need an endpoint with access to the selected block's state.
+`BASE_HARDFORK` defaults to `base:Denim`; match it to the block for historical forks
+([Base Anvil documentation](https://docs.base.org/sdks/base-anvil)).
+After changing `.env`, apply it with `docker compose up -d --wait`.
+
+Check RPC access from the repository root inside `dev`:
+
+```sh
+./scripts/dev/check-anvil.sh
+```
+
+Check startup logs from the host:
+
+```sh
+docker compose logs --tail 50 anvil
+```
 
 ## Storage
 

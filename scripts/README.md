@@ -1,4 +1,21 @@
 # Scripts
 
-Development utilities. Document arguments, required environment variables,
-and a runnable example for each script.
+Scripts are grouped by the container in which they run.
+
+| Script | Runs in | Purpose |
+| --- | --- | --- |
+| [`anvil/start.sh`](anvil/start.sh) | `anvil`, automatically through Compose | Start the Base fork |
+| [`dev/check-anvil.sh`](dev/check-anvil.sh) | `dev` | Check the Anvil RPC |
+
+From the repository root inside `dev`:
+
+```sh
+./scripts/dev/check-anvil.sh
+```
+
+The check uses `ANVIL_RPC_URL` (default `http://anvil:8545`) and requires `curl`
+and `jq`, included in the `dev` image. It prints the local block number and exits
+with `0` on success or `1` on failure. The request times out after 10 seconds.
+
+Compose supplies the Anvil startup settings; see [`.env.example`](../.env.example).
+Run Compose commands on the host, as described in [development](../docs/development.md).
