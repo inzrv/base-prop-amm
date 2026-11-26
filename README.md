@@ -2,8 +2,8 @@
 
 Proprietary AMM research and development on Base.
 
-Status: scaffold, development container, and a local Base fork via Anvil.
-The quoting model and implementation stack are undecided.
+Status: scaffolds, development container, and a local Base fork via Anvil.
+The market maker uses C++20; the quoting model and contract stack are undecided.
 
 See [development](docs/development.md) for container commands and storage,
 and [architecture](docs/architecture.md) for open design decisions.

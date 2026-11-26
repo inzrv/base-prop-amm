@@ -8,11 +8,14 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         bash \
         ca-certificates \
+        cmake \
         curl \
+        g++ \
         git \
         jq \
         less \
         libstdc++6 \
+        ninja-build \
         openssh-client \
         procps \
         ripgrep \

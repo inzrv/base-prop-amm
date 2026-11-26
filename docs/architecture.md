@@ -1,11 +1,12 @@
 # Architecture
 
-Proposed boundaries; interfaces and stack are undecided.
+The off-chain market maker uses C++20. Contract interfaces and the quote model
+are undecided.
 
 | Component | Proposed responsibility |
 | --- | --- |
 | Contracts | Custody, balance accounting, swap execution, limits |
-| Off-chain code | Market data, quote calculation, parameter updates |
+| Market maker | Market data, pool state, pricing, publication decisions, transaction management |
 
 ## Open decisions
 
@@ -13,4 +14,4 @@ Proposed boundaries; interfaces and stack are undecided.
 - Quote model, spread, inventory adjustment.
 - On-chain versus off-chain calculations; parameter delivery and freshness checks.
 - Behavior under stale prices, failed updates, or depleted inventory.
-- Languages, frameworks, testing tools.
+- Contract language and toolchain; test frameworks.

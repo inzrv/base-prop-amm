@@ -2,5 +2,4 @@
 
 | Directory | Contents |
 | --- | --- |
-| `src/` | Market data, quoting, inventory controls, contract updates |
-| `tests/` | Component tests |
+| [`market-maker/`](market-maker/README.md) | C++20 service for market data, pricing, inventory controls, and contract updates |

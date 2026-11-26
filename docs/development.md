@@ -1,7 +1,7 @@
 # Development
 
 Requires Docker with Compose. VS Code integration uses the Dev Containers extension.
-The `dev` service runs Debian as user `dev`; language toolchains are not installed.
+The `dev` service runs Debian as user `dev` and includes GCC, CMake, and Ninja.
 
 ## Run
 
@@ -17,6 +17,15 @@ docker compose exec dev bash
 - VS Code: **Dev Containers: Reopen in Container**; after Dockerfile changes,
   **Dev Containers: Rebuild Container**. Both services start; closing the container
   window stops them.
+
+## Market maker
+
+From the repository root inside `dev`:
+
+```sh
+./scripts/dev/build-market-maker.sh
+./build/market-maker/market-maker
+```
 
 ## Local Base fork
 
