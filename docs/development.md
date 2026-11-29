@@ -1,7 +1,8 @@
 # Development
 
 Requires Docker with Compose. VS Code integration uses the Dev Containers extension.
-The `dev` service runs Debian as user `dev` and includes GCC, CMake, and Ninja.
+The `dev` service runs Debian as user `dev` and includes GCC, CMake, Ninja,
+Boost headers, OpenSSL, and GoogleTest.
 
 ## Run
 

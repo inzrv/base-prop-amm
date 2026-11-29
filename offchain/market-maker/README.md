@@ -1,12 +1,9 @@
 # Market maker
 
-C++20 service for the full off-chain quoting cycle: market data, pool state,
-pricing, publication decisions, and on-chain updates.
+C++20 service for off-chain pricing and on-chain quote updates.
+Currently connects to a WebSocket and prints incoming messages to stdout.
 
-Status: buildable scaffold. The executable prints its status and exits;
-trading logic and network connections are not implemented.
-
-Internal module boundaries are undecided.
+Set the endpoint in `src/config.hpp` (default: Binance ETHUSDT).
 
 ## Build and run
 
@@ -17,6 +14,10 @@ Inside `dev`, from the repository root:
 ./build/market-maker/market-maker
 ```
 
-The build uses CMake, Ninja, and the C++ compiler installed in the `dev` image.
-Rebuild the dev container after Dockerfile changes. Build output and
-`compile_commands.json` are written to `build/market-maker/`.
+## Tests
+
+Tests use GoogleTest and run locally without an exchange connection.
+
+```sh
+ctest --test-dir build/market-maker --output-on-failure
+```

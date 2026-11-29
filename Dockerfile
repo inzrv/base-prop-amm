@@ -14,6 +14,9 @@ RUN apt-get update \
         git \
         jq \
         less \
+        libboost-dev \
+        libgtest-dev \
+        libssl-dev \
         libstdc++6 \
         ninja-build \
         openssh-client \

@@ -1,10 +1,37 @@
 cmake_minimum_required(VERSION 3.20)
 project(base_prop_amm_market_maker LANGUAGES CXX)
 
-add_executable(market-maker src/main.cpp)
-target_compile_features(market-maker PRIVATE cxx_std_20)
-set_target_properties(market-maker PROPERTIES CXX_EXTENSIONS OFF)
+find_package(Boost 1.81 REQUIRED CONFIG)
+find_package(OpenSSL REQUIRED)
+find_package(Threads REQUIRED)
 
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(market-maker PRIVATE -Wall -Wextra -Wpedantic)
+add_library(market-maker-network src/network/ws_client.cpp)
+target_include_directories(market-maker-network PUBLIC src)
+target_compile_features(market-maker-network PUBLIC cxx_std_20)
+target_link_libraries(market-maker-network PUBLIC
+    Boost::headers OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+
+add_executable(market-maker src/main.cpp)
+target_link_libraries(market-maker PRIVATE market-maker-network)
+
+foreach(target market-maker market-maker-network)
+    set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endforeach()
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(GTest REQUIRED)
+    add_executable(ws-client-test tests/ws_client_test.cpp)
+    target_link_libraries(ws-client-test PRIVATE market-maker-network GTest::gtest_main)
+    set_target_properties(ws-client-test PROPERTIES CXX_EXTENSIONS OFF)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(ws-client-test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    include(GoogleTest)
+    gtest_discover_tests(ws-client-test
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES TIMEOUT 10)
 endif()
