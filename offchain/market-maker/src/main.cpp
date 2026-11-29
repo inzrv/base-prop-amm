@@ -1,5 +1,5 @@
 #include "config.hpp"
-#include "network/http_rpc_client.hpp"
+#include "network/http_client.hpp"
 #include "network/ws_client.hpp"
 
 #include <boost/asio/co_spawn.hpp>
@@ -8,16 +8,34 @@
 #include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
 
-boost::asio::awaitable<void> print_rpc_response(market_maker::network::HttpRpcClient& client)
+boost::asio::awaitable<void> print_websocket_messages(market_maker::network::WsClient& client)
 {
-    auto response = co_await client.request(
-        R"({"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]})");
-    std::cout << response << '\n';
+    co_await client.connect();
+    while (auto message = co_await client.receive()) {
+        std::cout << message->payload << '\n' << std::flush;
+    }
+}
+
+boost::asio::awaitable<void> print_rpc_response(market_maker::network::HttpClient& client)
+{
+    co_await client.connect();
+    market_maker::network::HttpRequest request;
+    request.headers.set(boost::beast::http::field::content_type, "application/json");
+    request.headers.set(boost::beast::http::field::accept, "application/json");
+    request.body = R"({"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]})";
+    const auto response = co_await client.request(std::move(request));
+    std::cout << response.body << '\n';
+    if (response.status < 200 || response.status >= 300) {
+        throw std::runtime_error("HTTP request failed with status " +
+                                 std::to_string(response.status));
+    }
 }
 
 } // namespace
@@ -33,9 +51,11 @@ int main(int argc, char* argv[])
     try {
         boost::asio::io_context io;
         market_maker::network::WsClient ws_client(market_maker::config::websocket_endpoint());
-        market_maker::network::HttpRpcClient rpc_client(market_maker::config::http_rpc_endpoint());
+        market_maker::network::HttpClient http_client(market_maker::config::http_endpoint());
         int exit_code = EXIT_SUCCESS;
-        const auto on_complete = [&exit_code, rpc_mode](std::exception_ptr error) {
+        const auto on_complete = [&](std::exception_ptr error) {
+            ws_client.close();
+            http_client.close();
             if (error) {
                 exit_code = EXIT_FAILURE;
                 const char* client_name = rpc_mode ? "HTTP RPC" : "WebSocket";
@@ -49,12 +69,9 @@ int main(int argc, char* argv[])
             }
         };
         if (rpc_mode) {
-            boost::asio::co_spawn(io, print_rpc_response(rpc_client), on_complete);
+            boost::asio::co_spawn(io, print_rpc_response(http_client), on_complete);
         } else {
-            boost::asio::co_spawn(io, ws_client.run([](std::string message) {
-                std::cout << message << '\n' << std::flush;
-            }),
-                                  on_complete);
+            boost::asio::co_spawn(io, print_websocket_messages(ws_client), on_complete);
         }
         io.run();
         return exit_code;

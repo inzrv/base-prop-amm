@@ -1,7 +1,7 @@
 #pragma once
 
 #include "network/ws_client.hpp"
-#include "network/http_rpc_client.hpp"
+#include "network/http_client.hpp"
 
 namespace market_maker::config {
 
@@ -16,7 +16,7 @@ inline network::WsEndpoint websocket_endpoint()
     };
 }
 
-inline network::HttpRpcEndpoint http_rpc_endpoint()
+inline network::HttpEndpoint http_endpoint()
 {
     return {
         .host = "anvil",

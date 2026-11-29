@@ -7,7 +7,7 @@ find_package(Threads REQUIRED)
 
 add_library(market-maker-network
     src/network/ws_client.cpp
-    src/network/http_rpc_client.cpp)
+    src/network/http_client.cpp)
 target_include_directories(market-maker-network PUBLIC src)
 target_compile_features(market-maker-network PUBLIC cxx_std_20)
 target_link_libraries(market-maker-network PUBLIC
@@ -27,9 +27,9 @@ include(CTest)
 if(BUILD_TESTING)
     find_package(GTest REQUIRED)
     add_executable(ws-client-test tests/ws_client_test.cpp)
-    add_executable(http-rpc-client-test tests/http_rpc_client_test.cpp)
+    add_executable(http-client-test tests/http_client_test.cpp)
     include(GoogleTest)
-    foreach(target ws-client-test http-rpc-client-test)
+    foreach(target ws-client-test http-client-test)
         target_link_libraries(${target} PRIVATE market-maker-network GTest::gtest_main)
         set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
