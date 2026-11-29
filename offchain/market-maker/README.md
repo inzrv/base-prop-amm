@@ -1,9 +1,9 @@
 # Market maker
 
 C++20 service for off-chain pricing and on-chain quote updates.
-Currently connects to a WebSocket and prints incoming messages to stdout.
+Connects to a WebSocket or sends an HTTP JSON-RPC request and prints the response.
 
-Set the endpoint in `src/config.hpp` (default: Binance ETHUSDT).
+Set endpoints in `src/config.hpp` (defaults: Binance ETHUSDT and Anvil at `http://anvil:8545`).
 
 ## Build and run
 
@@ -12,6 +12,12 @@ Inside `dev`, from the repository root:
 ```sh
 ./scripts/dev/build-market-maker.sh
 ./build/market-maker/market-maker
+```
+
+To request `eth_blockNumber` from Anvil:
+
+```sh
+./build/market-maker/market-maker --rpc
 ```
 
 The build script checks formatting, builds the project, and runs `clang-tidy`.

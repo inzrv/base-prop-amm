@@ -5,7 +5,9 @@ find_package(Boost 1.81 REQUIRED CONFIG)
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 
-add_library(market-maker-network src/network/ws_client.cpp)
+add_library(market-maker-network
+    src/network/ws_client.cpp
+    src/network/http_rpc_client.cpp)
 target_include_directories(market-maker-network PUBLIC src)
 target_compile_features(market-maker-network PUBLIC cxx_std_20)
 target_link_libraries(market-maker-network PUBLIC
@@ -25,13 +27,16 @@ include(CTest)
 if(BUILD_TESTING)
     find_package(GTest REQUIRED)
     add_executable(ws-client-test tests/ws_client_test.cpp)
-    target_link_libraries(ws-client-test PRIVATE market-maker-network GTest::gtest_main)
-    set_target_properties(ws-client-test PROPERTIES CXX_EXTENSIONS OFF)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(ws-client-test PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
+    add_executable(http-rpc-client-test tests/http_rpc_client_test.cpp)
     include(GoogleTest)
-    gtest_discover_tests(ws-client-test
-        DISCOVERY_MODE PRE_TEST
-        PROPERTIES TIMEOUT 10)
+    foreach(target ws-client-test http-rpc-client-test)
+        target_link_libraries(${target} PRIVATE market-maker-network GTest::gtest_main)
+        set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+        gtest_discover_tests(${target}
+            DISCOVERY_MODE PRE_TEST
+            PROPERTIES TIMEOUT 10)
+    endforeach()
 endif()

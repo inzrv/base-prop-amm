@@ -1,6 +1,7 @@
 #pragma once
 
 #include "network/ws_client.hpp"
+#include "network/http_rpc_client.hpp"
 
 namespace market_maker::config {
 
@@ -12,6 +13,16 @@ inline network::WsEndpoint websocket_endpoint()
         .port = "9443",
         .target = "/ws/ethusdt@bookTicker",
         .tls = true,
+    };
+}
+
+inline network::HttpRpcEndpoint http_rpc_endpoint()
+{
+    return {
+        .host = "anvil",
+        .port = "8545",
+        .target = "/",
+        .tls = false,
     };
 }
 
