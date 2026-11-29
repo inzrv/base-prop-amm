@@ -29,17 +29,20 @@ using namespace std::chrono_literals;
 void validate(const WsEndpoint& endpoint, const MessageHandler& on_message)
 {
     if (endpoint.host.empty() || endpoint.host.find_first_of("/[] \t\r\n") != std::string::npos) {
-        throw std::invalid_argument("WebSocket host must be a hostname or an unbracketed IP address");
+        throw std::invalid_argument(
+            "WebSocket host must be a hostname or an unbracketed IP address");
     }
     unsigned port = 0;
-    const auto parsed = std::from_chars(endpoint.port.data(), endpoint.port.data() + endpoint.port.size(), port);
-    if (parsed.ec != std::errc{} || parsed.ptr != endpoint.port.data() + endpoint.port.size()
-        || port == 0 || port > 65535) {
+    const auto parsed =
+        std::from_chars(endpoint.port.data(), endpoint.port.data() + endpoint.port.size(), port);
+    if (parsed.ec != std::errc{} || parsed.ptr != endpoint.port.data() + endpoint.port.size() ||
+        port == 0 || port > 65535) {
         throw std::invalid_argument("WebSocket port must be a number between 1 and 65535");
     }
-    if (endpoint.target.empty() || endpoint.target.front() != '/'
-        || endpoint.target.find_first_of(" \t\r\n#") != std::string::npos) {
-        throw std::invalid_argument("WebSocket target must start with '/' and contain no whitespace or fragment");
+    if (endpoint.target.empty() || endpoint.target.front() != '/' ||
+        endpoint.target.find_first_of(" \t\r\n#") != std::string::npos) {
+        throw std::invalid_argument(
+            "WebSocket target must start with '/' and contain no whitespace or fragment");
     }
     if (!on_message) {
         throw std::invalid_argument("WebSocket message handler must be set");
@@ -48,17 +51,14 @@ void validate(const WsEndpoint& endpoint, const MessageHandler& on_message)
 
 std::string host_header(const WsEndpoint& endpoint)
 {
-    const auto host = endpoint.host.find(':') == std::string::npos
-        ? endpoint.host : '[' + endpoint.host + ']';
+    const auto host =
+        endpoint.host.find(':') == std::string::npos ? endpoint.host : '[' + endpoint.host + ']';
     return host + ':' + endpoint.port;
 }
 
 } // namespace
 
-WsClient::WsClient(WsEndpoint endpoint)
-    : endpoint_(std::move(endpoint))
-{
-}
+WsClient::WsClient(WsEndpoint endpoint) : endpoint_(std::move(endpoint)) {}
 
 void WsClient::stop()
 {
@@ -67,8 +67,8 @@ void WsClient::stop()
     }
     stopped_ = true;
     // Closing TCP alone leaves the WebSocket idle timer running.
-    const websocket::stream_base::timeout disabled_timeouts{
-        websocket::stream_base::none(), websocket::stream_base::none(), false};
+    const websocket::stream_base::timeout disabled_timeouts{websocket::stream_base::none(),
+                                                            websocket::stream_base::none(), false};
     if (plain_stream_) {
         beast::get_lowest_layer(*plain_stream_).close();
         plain_stream_->set_option(disabled_timeouts);
@@ -95,7 +95,8 @@ bool WsClient::check_result(const boost::system::error_code& error) const
 
 template <typename Stream>
 asio::awaitable<void> WsClient::connect_and_read(Stream& stream,
-    const Tcp::resolver::results_type& addresses, const MessageHandler& on_message)
+                                                 const Tcp::resolver::results_type& addresses,
+                                                 const MessageHandler& on_message)
 {
     boost::system::error_code error;
     beast::get_lowest_layer(stream).expires_after(30s);
@@ -107,8 +108,8 @@ asio::awaitable<void> WsClient::connect_and_read(Stream& stream,
 
     if constexpr (std::is_same_v<Stream, TlsStream>) {
         beast::get_lowest_layer(stream).expires_after(30s);
-        co_await stream.next_layer().async_handshake(ssl::stream_base::client,
-            asio::redirect_error(asio::use_awaitable, error));
+        co_await stream.next_layer().async_handshake(
+            ssl::stream_base::client, asio::redirect_error(asio::use_awaitable, error));
         if (!check_result(error)) {
             co_return;
         }
@@ -125,10 +126,10 @@ asio::awaitable<void> WsClient::connect_and_read(Stream& stream,
 
     websocket::response_type response;
     co_await stream.async_handshake(response, host_header(endpoint_), endpoint_.target,
-        asio::redirect_error(asio::use_awaitable, error));
+                                    asio::redirect_error(asio::use_awaitable, error));
     if (!stopped_ && error == websocket::error::upgrade_declined) {
-        std::string details = "HTTP " + std::to_string(response.result_int())
-            + ' ' + std::string(response.reason());
+        std::string details =
+            "HTTP " + std::to_string(response.result_int()) + ' ' + std::string(response.reason());
         auto body = response.body().substr(0, 1024);
         for (char& ch : body) {
             if (static_cast<unsigned char>(ch) < 0x20 || ch == 0x7f) {
@@ -176,8 +177,7 @@ asio::awaitable<void> WsClient::run(MessageHandler on_message) &
         resolver_.emplace(executor);
         boost::system::error_code error;
         const auto addresses = co_await resolver_->async_resolve(
-            endpoint_.host, endpoint_.port,
-            asio::redirect_error(asio::use_awaitable, error));
+            endpoint_.host, endpoint_.port, asio::redirect_error(asio::use_awaitable, error));
         if (!check_result(error)) {
             co_return;
         }
@@ -188,7 +188,8 @@ asio::awaitable<void> WsClient::run(MessageHandler on_message) &
             auto& stream = tls_stream_.emplace(executor, *tls_context_);
             stream.next_layer().set_verify_mode(ssl::verify_peer);
             stream.next_layer().set_verify_callback(ssl::host_name_verification(endpoint_.host));
-            if (!SSL_set_tlsext_host_name(stream.next_layer().native_handle(), endpoint_.host.c_str())) {
+            if (!SSL_set_tlsext_host_name(stream.next_layer().native_handle(),
+                                          endpoint_.host.c_str())) {
                 throw boost::system::system_error(boost::system::error_code{
                     static_cast<int>(ERR_get_error()), asio::error::get_ssl_category()});
             }

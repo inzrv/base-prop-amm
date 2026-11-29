@@ -15,8 +15,9 @@ int main()
         boost::asio::io_context io;
         market_maker::network::WsClient client(market_maker::config::websocket_endpoint());
         int exit_code = EXIT_SUCCESS;
-        boost::asio::co_spawn(io,
-            client.run([](std::string message) { std::cout << message << '\n' << std::flush; }),
+        boost::asio::co_spawn(
+            io, client.run([](std::string message) { std::cout << message << '\n'
+                                                               << std::flush; }),
             [&exit_code](std::exception_ptr error) {
                 if (error) {
                     exit_code = EXIT_FAILURE;

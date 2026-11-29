@@ -44,14 +44,15 @@ public:
 private:
     using Tcp = boost::asio::ip::tcp;
     using PlainStream = boost::beast::websocket::stream<boost::beast::tcp_stream>;
-    using TlsStream = boost::beast::websocket::stream<
-        boost::beast::ssl_stream<boost::beast::tcp_stream>>;
+    using TlsStream =
+        boost::beast::websocket::stream<boost::beast::ssl_stream<boost::beast::tcp_stream>>;
 
     bool check_result(const boost::system::error_code& error) const;
 
     template <typename Stream>
     boost::asio::awaitable<void> connect_and_read(Stream& stream,
-        const Tcp::resolver::results_type& addresses, const MessageHandler& on_message);
+                                                  const Tcp::resolver::results_type& addresses,
+                                                  const MessageHandler& on_message);
 
     WsEndpoint endpoint_;
     bool started_ = false;

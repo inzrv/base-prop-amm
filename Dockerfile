@@ -8,6 +8,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         bash \
         ca-certificates \
+        clang-format \
+        clang-tidy \
         cmake \
         curl \
         g++ \

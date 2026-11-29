@@ -122,7 +122,7 @@ protected:
     }
 
     void WithPeer(const std::function<void(tcp::socket)>& server_action,
-        const std::function<void()>& client_action)
+                  const std::function<void()>& client_action)
     {
         std::exception_ptr server_failure;
         std::thread server([&] {
@@ -140,8 +140,16 @@ protected:
         }
         // CTest's per-case timeout bounds a blocked accept/read on a broken client.
         server.join();
-        EXPECT_NO_THROW({ if (server_failure) { std::rethrow_exception(server_failure); } });
-        EXPECT_NO_THROW({ if (client_failure) { std::rethrow_exception(client_failure); } });
+        EXPECT_NO_THROW({
+            if (server_failure) {
+                std::rethrow_exception(server_failure);
+            }
+        });
+        EXPECT_NO_THROW({
+            if (client_failure) {
+                std::rethrow_exception(client_failure);
+            }
+        });
     }
 
     void CheckStopWhilePending(bool reading)
@@ -153,29 +161,31 @@ protected:
             stop_requested = true;
             client->stop();
         };
-        WithPeer([&](tcp::socket socket) {
-            if (reading) {
-                websocket::stream<tcp::socket> stream(std::move(socket));
-                stream.accept();
-                ping_and_expect_pong(stream);
-                asio::post(context, stop_client);
-                expect_peer_closed(stream.next_layer());
-            } else {
-                beast::flat_buffer buffer;
-                http::request<http::string_body> request;
-                http::read(socket, buffer, request);
-                // Leave the upgrade unanswered, then stop on the client's I/O thread.
-                asio::post(context, stop_client);
-                expect_peer_closed(socket);
-            }
-        }, [&] {
-            EXPECT_NO_THROW(run_operation(context, client->run([](std::string) {
-                ADD_FAILURE() << "Unexpected message while waiting for stop";
-            })));
-            // The coroutine has completed, so the owner may now be destroyed.
-            client.reset();
-            EXPECT_TRUE(stop_requested);
-        });
+        WithPeer(
+            [&](tcp::socket socket) {
+                if (reading) {
+                    websocket::stream<tcp::socket> stream(std::move(socket));
+                    stream.accept();
+                    ping_and_expect_pong(stream);
+                    asio::post(context, stop_client);
+                    expect_peer_closed(stream.next_layer());
+                } else {
+                    beast::flat_buffer buffer;
+                    http::request<http::string_body> request;
+                    http::read(socket, buffer, request);
+                    // Leave the upgrade unanswered, then stop on the client's I/O thread.
+                    asio::post(context, stop_client);
+                    expect_peer_closed(socket);
+                }
+            },
+            [&] {
+                EXPECT_NO_THROW(run_operation(context, client->run([](std::string) {
+                    ADD_FAILURE() << "Unexpected message while waiting for stop";
+                })));
+                // The coroutine has completed, so the owner may now be destroyed.
+                client.reset();
+                EXPECT_TRUE(stop_requested);
+            });
     }
 
     asio::io_context server_context_;
@@ -204,156 +214,170 @@ TEST_F(WsClientLoopback, StopBeforeStartPreventsConnection)
 TEST_F(WsClientLoopback, ReadsMessagesAndHandlesControlFrames)
 {
     std::vector<std::string> messages;
-    WithPeer([](tcp::socket socket) {
-        const auto authority = "127.0.0.1:" + std::to_string(socket.local_endpoint().port());
-        websocket::stream<tcp::socket> stream(std::move(socket));
-        beast::flat_buffer buffer;
-        http::request<http::string_body> request;
-        http::read(stream.next_layer(), buffer, request);
-        EXPECT_EQ(std::string(request.target()), "/feed?pair=ETHUSD");
-        EXPECT_EQ(std::string(request[http::field::host]), authority);
-        stream.accept(request);
-        ping_and_expect_pong(stream);
-        stream.text(true);
-        stream.write_some(false, asio::buffer(std::string("first-")));
-        stream.write_some(true, asio::buffer(std::string("message")));
-        stream.write(asio::buffer(std::string("second-message")));
-        stream.close(websocket::close_code::normal);
-    }, [&] {
-        run_client(endpoint(), [&](std::string message) { messages.push_back(std::move(message)); });
-    });
+    WithPeer(
+        [](tcp::socket socket) {
+            const auto authority = "127.0.0.1:" + std::to_string(socket.local_endpoint().port());
+            websocket::stream<tcp::socket> stream(std::move(socket));
+            beast::flat_buffer buffer;
+            http::request<http::string_body> request;
+            http::read(stream.next_layer(), buffer, request);
+            EXPECT_EQ(std::string(request.target()), "/feed?pair=ETHUSD");
+            EXPECT_EQ(std::string(request[http::field::host]), authority);
+            stream.accept(request);
+            ping_and_expect_pong(stream);
+            stream.text(true);
+            stream.write_some(false, asio::buffer(std::string("first-")));
+            stream.write_some(true, asio::buffer(std::string("message")));
+            stream.write(asio::buffer(std::string("second-message")));
+            stream.close(websocket::close_code::normal);
+        },
+        [&] {
+            run_client(endpoint(),
+                       [&](std::string message) { messages.push_back(std::move(message)); });
+        });
     EXPECT_EQ(messages, (std::vector<std::string>{"first-message", "second-message"}));
 }
 
 TEST_F(WsClientLoopback, ReportsRejectedHandshake)
 {
-    WithPeer([](tcp::socket socket) {
-        beast::flat_buffer buffer;
-        http::request<http::string_body> request;
-        http::read(socket, buffer, request);
-        http::response<http::string_body> response{http::status::forbidden, 11};
-        response.body() = "Upgrade rejected";
-        response.prepare_payload();
-        http::write(socket, response);
-    }, [&] {
-        try {
-            run_client(endpoint(), [](std::string) {
-                ADD_FAILURE() << "Unexpected message after rejected upgrade";
-            });
-            ADD_FAILURE() << "Rejected handshake was reported as successful";
-        } catch (const boost::system::system_error& error) {
-            EXPECT_EQ(error.code(), websocket::error::upgrade_declined);
-            const std::string message = error.what();
-            EXPECT_NE(message.find("HTTP 403 Forbidden"), std::string::npos);
-            EXPECT_NE(message.find("Upgrade rejected"), std::string::npos);
-        }
-    });
+    WithPeer(
+        [](tcp::socket socket) {
+            beast::flat_buffer buffer;
+            http::request<http::string_body> request;
+            http::read(socket, buffer, request);
+            http::response<http::string_body> response{http::status::forbidden, 11};
+            response.body() = "Upgrade rejected";
+            response.prepare_payload();
+            http::write(socket, response);
+        },
+        [&] {
+            try {
+                run_client(endpoint(), [](std::string) {
+                    ADD_FAILURE() << "Unexpected message after rejected upgrade";
+                });
+                ADD_FAILURE() << "Rejected handshake was reported as successful";
+            } catch (const boost::system::system_error& error) {
+                EXPECT_EQ(error.code(), websocket::error::upgrade_declined);
+                const std::string message = error.what();
+                EXPECT_NE(message.find("HTTP 403 Forbidden"), std::string::npos);
+                EXPECT_NE(message.find("Upgrade rejected"), std::string::npos);
+            }
+        });
 }
 
 TEST_F(WsClientLoopback, BoundsAndFlattensHandshakeErrorBody)
 {
-    WithPeer([](tcp::socket socket) {
-        beast::flat_buffer buffer;
-        http::request<http::string_body> request;
-        http::read(socket, buffer, request);
-        http::response<http::string_body> response{http::status::forbidden, 11};
-        response.body() = "Access denied\r\n\t\x1b" + std::string(2048, 'x') + "omitted-tail";
-        response.prepare_payload();
-        http::write(socket, response);
-    }, [&] {
-        try {
-            run_client(endpoint(), [](std::string) { ADD_FAILURE() << "Unexpected message"; });
-            ADD_FAILURE() << "Rejected handshake was reported as successful";
-        } catch (const boost::system::system_error& error) {
-            const std::string message = error.what();
-            EXPECT_NE(message.find("Access denied"), std::string::npos);
-            EXPECT_NE(message.find("..."), std::string::npos);
-            EXPECT_EQ(message.find("omitted-tail"), std::string::npos);
-            EXPECT_EQ(message.find_first_of("\r\n\t\x1b"), std::string::npos);
-            EXPECT_LT(message.size(), 2048u);
-        }
-    });
+    WithPeer(
+        [](tcp::socket socket) {
+            beast::flat_buffer buffer;
+            http::request<http::string_body> request;
+            http::read(socket, buffer, request);
+            http::response<http::string_body> response{http::status::forbidden, 11};
+            response.body() = "Access denied\r\n\t\x1b" + std::string(2048, 'x') + "omitted-tail";
+            response.prepare_payload();
+            http::write(socket, response);
+        },
+        [&] {
+            try {
+                run_client(endpoint(), [](std::string) { ADD_FAILURE() << "Unexpected message"; });
+                ADD_FAILURE() << "Rejected handshake was reported as successful";
+            } catch (const boost::system::system_error& error) {
+                const std::string message = error.what();
+                EXPECT_NE(message.find("Access denied"), std::string::npos);
+                EXPECT_NE(message.find("..."), std::string::npos);
+                EXPECT_EQ(message.find("omitted-tail"), std::string::npos);
+                EXPECT_EQ(message.find_first_of("\r\n\t\x1b"), std::string::npos);
+                EXPECT_LT(message.size(), 2048u);
+            }
+        });
 }
 
 TEST_F(WsClientLoopback, DoesNotInventHttpStatusWhenPeerDisconnects)
 {
-    WithPeer([](tcp::socket socket) {
-        beast::flat_buffer buffer;
-        http::request<http::string_body> request;
-        http::read(socket, buffer, request);
-    }, [&] {
-        try {
-            run_client(endpoint(), [](std::string) { ADD_FAILURE() << "Unexpected message"; });
-            ADD_FAILURE() << "Disconnected peer was reported as successful";
-        } catch (const boost::system::system_error& error) {
-            EXPECT_NE(error.code(), websocket::error::upgrade_declined);
-            EXPECT_EQ(std::string(error.what()).find("HTTP "), std::string::npos);
-        }
-    });
+    WithPeer(
+        [](tcp::socket socket) {
+            beast::flat_buffer buffer;
+            http::request<http::string_body> request;
+            http::read(socket, buffer, request);
+        },
+        [&] {
+            try {
+                run_client(endpoint(), [](std::string) { ADD_FAILURE() << "Unexpected message"; });
+                ADD_FAILURE() << "Disconnected peer was reported as successful";
+            } catch (const boost::system::system_error& error) {
+                EXPECT_NE(error.code(), websocket::error::upgrade_declined);
+                EXPECT_EQ(std::string(error.what()).find("HTTP "), std::string::npos);
+            }
+        });
 }
 
 TEST_F(WsClientLoopback, CallbackFailureClosesConnection)
 {
     std::promise<void> peer_closed;
     auto closed = peer_closed.get_future();
-    WithPeer([&](tcp::socket socket) {
-        websocket::stream<tcp::socket> stream(std::move(socket));
-        stream.accept();
-        stream.write(asio::buffer(std::string("trigger")));
-        expect_peer_closed(stream.next_layer());
-        peer_closed.set_value();
-    }, [&] {
-        asio::io_context context;
-        WsClient client(endpoint());
-        try {
-            run_operation(context, client.run([](std::string) {
-                throw std::runtime_error("Callback failed");
-            }));
-            ADD_FAILURE() << "Callback exception was swallowed";
-        } catch (const std::runtime_error& error) {
-            EXPECT_STREQ(error.what(), "Callback failed");
-        }
-        // Completion must close TCP even while the owner remains alive.
-        EXPECT_EQ(closed.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    });
+    WithPeer(
+        [&](tcp::socket socket) {
+            websocket::stream<tcp::socket> stream(std::move(socket));
+            stream.accept();
+            stream.write(asio::buffer(std::string("trigger")));
+            expect_peer_closed(stream.next_layer());
+            peer_closed.set_value();
+        },
+        [&] {
+            asio::io_context context;
+            WsClient client(endpoint());
+            try {
+                run_operation(context, client.run([](std::string) {
+                    throw std::runtime_error("Callback failed");
+                }));
+                ADD_FAILURE() << "Callback exception was swallowed";
+            } catch (const std::runtime_error& error) {
+                EXPECT_STREQ(error.what(), "Callback failed");
+            }
+            // Completion must close TCP even while the owner remains alive.
+            EXPECT_EQ(closed.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        });
 }
 
 TEST_F(WsClientLoopback, RejectsRepeatedRunWithoutDisruptingConnection)
 {
-    WithPeer([](tcp::socket socket) {
-        websocket::stream<tcp::socket> stream(std::move(socket));
-        stream.accept();
-        stream.write(asio::buffer(std::string("original")));
-        stream.close(websocket::close_code::normal);
-    }, [&] {
-        asio::io_context context;
-        WsClient client(endpoint());
-        std::vector<std::string> messages;
-        std::array<std::exception_ptr, 2> failures{};
-        std::array<bool, 2> completed{};
-        for (std::size_t i = 0; i < failures.size(); ++i) {
-            asio::co_spawn(context,
-                client.run([&](std::string message) { messages.push_back(std::move(message)); }),
-                [&, i](std::exception_ptr error) {
-                    failures[i] = error;
-                    completed[i] = true;
-                });
-        }
-        context.run();
-        EXPECT_TRUE(completed[0] && completed[1]);
-        unsigned rejected = 0;
-        for (const auto& failure : failures) {
-            if (failure) {
-                try {
-                    std::rethrow_exception(failure);
-                } catch (const std::logic_error&) {
-                    ++rejected;
+    WithPeer(
+        [](tcp::socket socket) {
+            websocket::stream<tcp::socket> stream(std::move(socket));
+            stream.accept();
+            stream.write(asio::buffer(std::string("original")));
+            stream.close(websocket::close_code::normal);
+        },
+        [&] {
+            asio::io_context context;
+            WsClient client(endpoint());
+            std::vector<std::string> messages;
+            std::array<std::exception_ptr, 2> failures{};
+            std::array<bool, 2> completed{};
+            for (std::size_t i = 0; i < failures.size(); ++i) {
+                asio::co_spawn(context, client.run([&](std::string message) {
+                    messages.push_back(std::move(message));
+                }),
+                               [&, i](std::exception_ptr error) {
+                                   failures[i] = error;
+                                   completed[i] = true;
+                               });
+            }
+            context.run();
+            EXPECT_TRUE(completed[0] && completed[1]);
+            unsigned rejected = 0;
+            for (const auto& failure : failures) {
+                if (failure) {
+                    try {
+                        std::rethrow_exception(failure);
+                    } catch (const std::logic_error&) {
+                        ++rejected;
+                    }
                 }
             }
-        }
-        EXPECT_EQ(rejected, 1u);
-        EXPECT_EQ(messages, (std::vector<std::string>{"original"}));
-    });
+            EXPECT_EQ(rejected, 1u);
+            EXPECT_EQ(messages, (std::vector<std::string>{"original"}));
+        });
 }
 
 TEST_F(WsClientLoopback, StopsPendingHandshake)
@@ -369,22 +393,24 @@ TEST_F(WsClientLoopback, StopsPendingRead)
 TEST_F(WsClientLoopback, StopInCallbackSuppressesBufferedMessages)
 {
     std::vector<std::string> messages;
-    WithPeer([](tcp::socket socket) {
-        websocket::stream<tcp::socket> stream(std::move(socket));
-        stream.accept();
-        // Send both messages together so the second may already be buffered.
-        const std::array<unsigned char, 10> frames{
-            0x81, 0x03, 'o', 'n', 'e', 0x81, 0x03, 't', 'w', 'o'};
-        asio::write(stream.next_layer(), asio::buffer(frames));
-        expect_peer_closed(stream.next_layer());
-    }, [&] {
-        asio::io_context context;
-        WsClient client(endpoint());
-        run_operation(context, client.run([&](std::string message) {
-            messages.push_back(std::move(message));
-            client.stop();
-        }));
-    });
+    WithPeer(
+        [](tcp::socket socket) {
+            websocket::stream<tcp::socket> stream(std::move(socket));
+            stream.accept();
+            // Send both messages together so the second may already be buffered.
+            const std::array<unsigned char, 10> frames{0x81, 0x03, 'o', 'n', 'e',
+                                                       0x81, 0x03, 't', 'w', 'o'};
+            asio::write(stream.next_layer(), asio::buffer(frames));
+            expect_peer_closed(stream.next_layer());
+        },
+        [&] {
+            asio::io_context context;
+            WsClient client(endpoint());
+            run_operation(context, client.run([&](std::string message) {
+                messages.push_back(std::move(message));
+                client.stop();
+            }));
+        });
     EXPECT_EQ(messages, (std::vector<std::string>{"one"}));
 }
 
