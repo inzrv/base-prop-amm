@@ -282,6 +282,8 @@ asio::awaitable<HttpResponse> HttpClient::exchange(Stream& stream,
                                   asio::redirect_error(asio::use_awaitable, error));
         // In particular, never reinterpret TLS stream_truncated as HTTP EOF.
         check_result(error);
+        // The parser retains the HEAD request's body-skipping context.
+        const bool keep_alive = parser.keep_alive();
         auto response = parser.release();
         if (response.result_int() == 101) {
             throw boost::system::system_error(
@@ -292,7 +294,7 @@ asio::awaitable<HttpResponse> HttpClient::exchange(Stream& stream,
             continue;
         }
         transport.expires_never();
-        if (!response.keep_alive() || response.need_eof()) {
+        if (!keep_alive) {
             // The complete response is usable even though the connection is not.
             close();
         }

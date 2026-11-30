@@ -506,6 +506,31 @@ TEST_F(HttpClientLoopback, HeadResponseHasNoBodyAndConnectionRemainsUsable)
         });
 }
 
+TEST_F(HttpClientLoopback, HeadResponseWithoutContentLengthKeepsConnectionUsable)
+{
+    WithPeer(
+        [](tcp::socket socket) {
+            EXPECT_EQ(read_request(socket).method(), http::verb::head);
+            const std::string headers = "HTTP/1.1 200 OK\r\n\r\n";
+            asio::write(socket, asio::buffer(headers));
+            EXPECT_EQ(read_request(socket).method(), http::verb::post);
+            reply(socket, http::status::ok, rpc_response);
+        },
+        [&] {
+            asio::io_context context;
+            HttpClient client(endpoint());
+            run_operation(context, client.connect());
+            HttpRequest request;
+            request.method = http::verb::head;
+            const auto response = run_operation(context, client.request(std::move(request)));
+            EXPECT_EQ(response.status, 200u);
+            EXPECT_TRUE(response.body.empty());
+            EXPECT_TRUE(client.is_connected());
+            EXPECT_EQ(run_operation(context, client.request(make_request())).body, rpc_response);
+            client.close();
+        });
+}
+
 TEST_F(HttpClientLoopback, SkipsInformationalResponses)
 {
     WithPeer(
