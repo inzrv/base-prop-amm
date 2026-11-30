@@ -25,7 +25,7 @@ Formatting violations fail the build; `clang-tidy` warnings are nonfatal.
 
 ## Tests
 
-Tests use GoogleTest and run locally without an exchange connection.
+Tests use GoogleTest and local HTTP/WebSocket servers, including TLS.
 
 ```sh
 ctest --test-dir build/market-maker --output-on-failure

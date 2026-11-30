@@ -1,6 +1,6 @@
 #include "http_client.hpp"
+#include "detail/connection.hpp"
 
-#include <boost/asio/ip/address.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/ssl.hpp>
 #include <boost/asio/this_coro.hpp>
@@ -10,12 +10,8 @@
 #include <boost/beast/ssl.hpp>
 #include <boost/system/system_error.hpp>
 
-#include <openssl/err.h>
-#include <openssl/ssl.h>
-
 #include <algorithm>
 #include <cassert>
-#include <charconv>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -28,30 +24,9 @@ namespace beast = boost::beast;
 namespace http = beast::http;
 namespace ssl = asio::ssl;
 
-bool contains_invalid_character(const std::string& value)
-{
-    return std::any_of(value.begin(), value.end(),
-                       [](unsigned char ch) { return ch <= 0x20 || ch >= 0x7f; });
-}
-
 void validate(const HttpEndpoint& endpoint, const HttpClientOptions& options)
 {
-    if (endpoint.host.empty() || contains_invalid_character(endpoint.host) ||
-        endpoint.host.find_first_of("/[]?#@\\") != std::string::npos) {
-        throw std::invalid_argument("HTTP host must be a hostname or an unbracketed IP address");
-    }
-    unsigned port = 0;
-    const auto parsed =
-        std::from_chars(endpoint.port.data(), endpoint.port.data() + endpoint.port.size(), port);
-    if (parsed.ec != std::errc{} || parsed.ptr != endpoint.port.data() + endpoint.port.size() ||
-        port == 0 || port > 65535) {
-        throw std::invalid_argument("HTTP port must be a number between 1 and 65535");
-    }
-    if (endpoint.target.empty() || endpoint.target.front() != '/' ||
-        contains_invalid_character(endpoint.target) ||
-        endpoint.target.find('#') != std::string::npos) {
-        throw std::invalid_argument("HTTP target must be an encoded path with no fragment");
-    }
+    detail::validate_endpoint(endpoint.host, endpoint.port, endpoint.target, "HTTP");
     if (options.connect_timeout.count() <= 0 || options.request_timeout.count() <= 0 ||
         options.max_response_body_size == 0) {
         throw std::invalid_argument("HTTP timeouts and response body limit must be positive");
@@ -94,13 +69,6 @@ void validate(const HttpRequest& message)
             throw std::invalid_argument("HTTP header contains invalid characters");
         }
     }
-}
-
-std::string host_header(const HttpEndpoint& endpoint)
-{
-    const auto host =
-        endpoint.host.find(':') == std::string::npos ? endpoint.host : '[' + endpoint.host + ']';
-    return host + ':' + endpoint.port;
 }
 
 } // namespace
@@ -238,17 +206,9 @@ asio::awaitable<void> HttpClient::connect() &
             endpoint_.host, endpoint_.port, asio::redirect_error(asio::use_awaitable, error));
         check_result(error);
         if (endpoint_.tls) {
-            tls_context_.emplace(ssl::context::tls_client);
-            tls_context_->set_default_verify_paths();
+            tls_context_.emplace(detail::make_tls_context());
             auto& stream = tls_stream_.emplace(executor, *tls_context_);
-            stream.set_verify_mode(ssl::verify_peer);
-            stream.set_verify_callback(ssl::host_name_verification(endpoint_.host));
-            asio::ip::make_address(endpoint_.host, error);
-            if (error &&
-                !SSL_set_tlsext_host_name(stream.native_handle(), endpoint_.host.c_str())) {
-                throw boost::system::system_error(boost::system::error_code{
-                    static_cast<int>(ERR_get_error()), asio::error::get_ssl_category()});
-            }
+            detail::configure_tls_peer(stream, endpoint_.host);
             co_await establish(stream, addresses);
         } else {
             auto& stream = plain_stream_.emplace(executor);
@@ -314,7 +274,7 @@ asio::awaitable<HttpResponse> HttpClient::request(HttpRequest message) &
     for (const auto& field : message.headers) {
         outgoing.insert(field.name_string(), field.value());
     }
-    outgoing.set(http::field::host, host_header(endpoint_));
+    outgoing.set(http::field::host, detail::host_header(endpoint_.host, endpoint_.port));
     outgoing.keep_alive(true);
     outgoing.body() = std::move(message.body);
     outgoing.prepare_payload();

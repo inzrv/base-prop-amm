@@ -22,6 +22,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace asio = boost::asio;
 namespace beast = boost::beast;
@@ -269,6 +270,44 @@ TEST_F(WsClientLoopback, ConnectsBeforeReadingAndReturnsCompleteMessages)
         });
 }
 
+TEST_F(WsClientLoopback, ReceivedPayloadsRemainIndependentAcrossMessageSizes)
+{
+    const std::array<WsMessage, 5> expected{
+        WsMessage{"short", false}, WsMessage{std::string(65536, 'x'), false},
+        WsMessage{std::string("\0\1\0", 3), true}, WsMessage{"", false},
+        WsMessage{std::string(8192, 'y'), true}};
+    std::vector<WsMessage> received;
+    WithPeer(
+        [&](tcp::socket socket) {
+            websocket::stream<tcp::socket> stream(std::move(socket));
+            stream.accept();
+            for (const auto& message : expected) {
+                stream.binary(message.binary);
+                stream.write(asio::buffer(message.payload));
+            }
+            stream.close(websocket::close_code::normal);
+        },
+        [&] {
+            asio::io_context context;
+            WsClient client(endpoint());
+            run_operation(context, client.connect());
+            for (const auto& message : expected) {
+                auto result = run_operation(context, client.receive());
+                ASSERT_TRUE(result);
+                EXPECT_EQ(result->payload, message.payload);
+                EXPECT_EQ(result->binary, message.binary);
+                received.push_back(std::move(*result));
+            }
+            EXPECT_FALSE(run_operation(context, client.receive()));
+        });
+    // Returned messages retain their own storage after later reads and destruction.
+    ASSERT_EQ(received.size(), expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(received[i].payload, expected[i].payload);
+        EXPECT_EQ(received[i].binary, expected[i].binary);
+    }
+}
+
 TEST_F(WsClientLoopback, SendsBinaryMessageWhileReceiving)
 {
     WithPeer(
@@ -497,7 +536,7 @@ TEST_F(WsClientLoopback, CloseCancelsPendingHandshake)
         });
 }
 
-TEST_F(WsClientLoopback, CloseCancelsReadAndAllowsReconnectAfterCompletion)
+TEST_F(WsClientLoopback, CloseCancelsPartialReadAndAllowsReconnectAfterCompletion)
 {
     asio::io_context context;
     WsClient client(endpoint());
@@ -514,6 +553,7 @@ TEST_F(WsClientLoopback, CloseCancelsReadAndAllowsReconnectAfterCompletion)
             {
                 websocket::stream<tcp::socket> stream(acceptor_.accept());
                 stream.accept();
+                stream.write_some(false, asio::buffer(std::string("discarded-partial-message")));
                 ping_and_expect_pong(stream);
                 asio::post(context, [&] {
                     asio::co_spawn(context, close_and_reject_early_reconnect(client),

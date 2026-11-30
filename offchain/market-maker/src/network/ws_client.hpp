@@ -4,6 +4,7 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl/context.hpp>
+#include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/core/tcp_stream.hpp>
 #include <boost/beast/ssl/ssl_stream.hpp>
 #include <boost/beast/websocket/stream.hpp>
@@ -103,6 +104,7 @@ private:
     std::optional<boost::asio::ssl::context> tls_context_;
     std::optional<PlainStream> plain_stream_;
     std::optional<TlsStream> tls_stream_;
+    boost::beast::flat_buffer receive_buffer_;
 };
 
 } // namespace market_maker::network

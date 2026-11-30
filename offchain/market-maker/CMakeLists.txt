@@ -6,6 +6,7 @@ find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 
 add_library(market-maker-network
+    src/network/detail/connection.cpp
     src/network/ws_client.cpp
     src/network/http_client.cpp)
 target_include_directories(market-maker-network PUBLIC src)
@@ -28,8 +29,12 @@ if(BUILD_TESTING)
     find_package(GTest REQUIRED)
     add_executable(ws-client-test tests/ws_client_test.cpp)
     add_executable(http-client-test tests/http_client_test.cpp)
+    add_executable(tls-client-test tests/tls_client_test.cpp)
+    target_compile_definitions(tls-client-test PRIVATE
+        MARKET_MAKER_TEST_TLS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/tls")
+    add_executable(connection-helpers-test tests/connection_helpers_test.cpp)
     include(GoogleTest)
-    foreach(target ws-client-test http-client-test)
+    foreach(target ws-client-test http-client-test tls-client-test connection-helpers-test)
         target_link_libraries(${target} PRIVATE market-maker-network GTest::gtest_main)
         set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

@@ -1,6 +1,7 @@
 #include "ws_client.hpp"
+#include "detail/connection.hpp"
 
-#include <boost/asio/ip/address.hpp>
+#include <boost/asio/buffer.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/ssl.hpp>
 #include <boost/asio/this_coro.hpp>
@@ -10,12 +11,7 @@
 #include <boost/beast/websocket.hpp>
 #include <boost/system/system_error.hpp>
 
-#include <openssl/err.h>
-#include <openssl/ssl.h>
-
-#include <algorithm>
 #include <cassert>
-#include <charconv>
 #include <stdexcept>
 #include <type_traits>
 
@@ -27,42 +23,13 @@ namespace beast = boost::beast;
 namespace ssl = asio::ssl;
 namespace websocket = beast::websocket;
 
-bool contains_invalid_character(const std::string& value)
-{
-    return std::any_of(value.begin(), value.end(),
-                       [](unsigned char ch) { return ch <= 0x20 || ch >= 0x7f; });
-}
-
 void validate(const WsEndpoint& endpoint, const WsClientOptions& options)
 {
-    if (endpoint.host.empty() || contains_invalid_character(endpoint.host) ||
-        endpoint.host.find_first_of("/[]?#@\\") != std::string::npos) {
-        throw std::invalid_argument(
-            "WebSocket host must be a hostname or an unbracketed IP address");
-    }
-    unsigned port = 0;
-    const auto parsed =
-        std::from_chars(endpoint.port.data(), endpoint.port.data() + endpoint.port.size(), port);
-    if (parsed.ec != std::errc{} || parsed.ptr != endpoint.port.data() + endpoint.port.size() ||
-        port == 0 || port > 65535) {
-        throw std::invalid_argument("WebSocket port must be a number between 1 and 65535");
-    }
-    if (endpoint.target.empty() || endpoint.target.front() != '/' ||
-        contains_invalid_character(endpoint.target) ||
-        endpoint.target.find('#') != std::string::npos) {
-        throw std::invalid_argument("WebSocket target must be an encoded path with no fragment");
-    }
+    detail::validate_endpoint(endpoint.host, endpoint.port, endpoint.target, "WebSocket");
     if (options.connect_timeout.count() <= 0 || options.idle_timeout.count() <= 0 ||
         options.max_message_size == 0) {
         throw std::invalid_argument("WebSocket timeouts and message limit must be positive");
     }
-}
-
-std::string host_header(const WsEndpoint& endpoint)
-{
-    const auto host =
-        endpoint.host.find(':') == std::string::npos ? endpoint.host : '[' + endpoint.host + ']';
-    return host + ':' + endpoint.port;
 }
 
 std::string handshake_error(const websocket::response_type& response)
@@ -178,6 +145,7 @@ void WsClient::reset_connection()
     plain_stream_.reset();
     tls_context_.reset();
     resolver_.reset();
+    receive_buffer_.consume(receive_buffer_.size());
     close_reason_ = {};
 }
 
@@ -217,7 +185,8 @@ asio::awaitable<void> WsClient::handshake(Stream& stream,
     stream.read_message_max(options_.max_message_size);
 
     websocket::response_type response;
-    co_await stream.async_handshake(response, host_header(endpoint_), endpoint_.target,
+    co_await stream.async_handshake(response, detail::host_header(endpoint_.host, endpoint_.port),
+                                    endpoint_.target,
                                     asio::redirect_error(asio::use_awaitable, error));
     if (!state_.is_closed() && error == websocket::error::upgrade_declined) {
         throw boost::system::system_error(error, handshake_error(response));
@@ -239,17 +208,9 @@ asio::awaitable<void> WsClient::connect() &
         check_result(error);
 
         if (endpoint_.tls) {
-            tls_context_.emplace(ssl::context::tls_client);
-            tls_context_->set_default_verify_paths();
+            tls_context_.emplace(detail::make_tls_context());
             auto& stream = tls_stream_.emplace(executor, *tls_context_);
-            stream.next_layer().set_verify_mode(ssl::verify_peer);
-            stream.next_layer().set_verify_callback(ssl::host_name_verification(endpoint_.host));
-            asio::ip::make_address(endpoint_.host, error);
-            if (error && !SSL_set_tlsext_host_name(stream.next_layer().native_handle(),
-                                                   endpoint_.host.c_str())) {
-                throw boost::system::system_error(boost::system::error_code{
-                    static_cast<int>(ERR_get_error()), asio::error::get_ssl_category()});
-            }
+            detail::configure_tls_peer(stream.next_layer(), endpoint_.host);
             co_await handshake(stream, addresses);
         } else {
             auto& stream = plain_stream_.emplace(executor);
@@ -295,11 +256,10 @@ asio::awaitable<std::optional<WsMessage>> WsClient::receive() &
     state_.begin(Operation::receive);
     std::optional<WsMessage> result;
     try {
-        beast::flat_buffer buffer;
         boost::system::error_code error;
         bool binary;
         if (tls_stream_) {
-            co_await tls_stream_->async_read(buffer,
+            co_await tls_stream_->async_read(receive_buffer_,
                                              asio::redirect_error(asio::use_awaitable, error));
             binary = tls_stream_->got_binary();
         } else {
@@ -307,7 +267,8 @@ asio::awaitable<std::optional<WsMessage>> WsClient::receive() &
                 throw std::logic_error("Connected WebSocket client has no stream");
             }
             auto& stream = plain_stream_.value();
-            co_await stream.async_read(buffer, asio::redirect_error(asio::use_awaitable, error));
+            co_await stream.async_read(receive_buffer_,
+                                       asio::redirect_error(asio::use_awaitable, error));
             binary = stream.got_binary();
         }
         if (!state_.is_closed() && error == websocket::error::closed) {
@@ -319,7 +280,8 @@ asio::awaitable<std::optional<WsMessage>> WsClient::receive() &
             close();
         } else {
             check_result(error);
-            result.emplace(WsMessage{beast::buffers_to_string(buffer.data()), binary});
+            result.emplace(WsMessage{beast::buffers_to_string(receive_buffer_.data()), binary});
+            receive_buffer_.consume(receive_buffer_.size());
         }
     } catch (...) {
         close();
