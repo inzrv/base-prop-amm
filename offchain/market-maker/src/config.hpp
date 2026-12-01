@@ -5,9 +5,9 @@
 
 namespace market_maker::config {
 
-inline network::WsEndpoint websocket_endpoint()
+inline network::WsEndpoint binance_websocket_endpoint()
 {
-    // Example public feed: no separate subscription message is required.
+    // The raw stream URL subscribes to this symbol's best bid/ask updates.
     return {
         .host = "stream.binance.com",
         .port = "9443",

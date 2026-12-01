@@ -1,6 +1,7 @@
 #include "config.hpp"
+#include "exchanges/binance/binance_gateway.hpp"
+#include "market_data/events.hpp"
 #include "network/http_client.hpp"
-#include "network/ws_client.hpp"
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
@@ -12,14 +13,42 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 
 namespace {
 
-boost::asio::awaitable<void> print_websocket_messages(market_maker::network::WsClient& client)
+const char* state_name(market_maker::market_data::GatewayState state)
 {
-    co_await client.connect();
-    while (auto message = co_await client.receive()) {
-        std::cout << message->payload << '\n' << std::flush;
+    using market_maker::market_data::GatewayState;
+    switch (state) {
+    case GatewayState::connecting:
+        return "connecting";
+    case GatewayState::connected:
+        return "connected";
+    case GatewayState::disconnected:
+        return "disconnected";
+    case GatewayState::stopped:
+        return "stopped";
+    }
+    return "unknown";
+}
+
+void print_market_event(market_maker::market_data::MarketDataEvent event)
+{
+    using market_maker::market_data::ConnectionEvent;
+    using market_maker::market_data::QuoteUpdate;
+    if (const auto* quote = std::get_if<QuoteUpdate>(&event)) {
+        std::cout << quote->symbol << " bid=" << quote->bid_price << " qty=" << quote->bid_quantity
+                  << " ask=" << quote->ask_price << " qty=" << quote->ask_quantity
+                  << " update=" << quote->update_id << '\n'
+                  << std::flush;
+    } else {
+        const auto& connection = std::get<ConnectionEvent>(event);
+        std::cerr << "Binance " << state_name(connection.state);
+        if (!connection.message.empty()) {
+            std::cerr << ": " << connection.message;
+        }
+        std::cerr << '\n';
     }
 }
 
@@ -50,28 +79,29 @@ int main(int argc, char* argv[])
 
     try {
         boost::asio::io_context io;
-        market_maker::network::WsClient ws_client(market_maker::config::websocket_endpoint());
+        market_maker::exchanges::binance::BinanceGateway gateway(
+            market_maker::config::binance_websocket_endpoint(), print_market_event);
         market_maker::network::HttpClient http_client(market_maker::config::http_endpoint());
         int exit_code = EXIT_SUCCESS;
         const auto on_complete = [&](std::exception_ptr error) {
-            ws_client.close();
+            gateway.stop();
             http_client.close();
             if (error) {
                 exit_code = EXIT_FAILURE;
-                const char* client_name = rpc_mode ? "HTTP RPC" : "WebSocket";
+                const char* client_name = rpc_mode ? "HTTP RPC client" : "Binance gateway";
                 try {
                     std::rethrow_exception(error);
                 } catch (const std::exception& exception) {
-                    std::cerr << client_name << " client failed: " << exception.what() << '\n';
+                    std::cerr << client_name << " failed: " << exception.what() << '\n';
                 } catch (...) {
-                    std::cerr << client_name << " client failed with an unknown exception\n";
+                    std::cerr << client_name << " failed with an unknown exception\n";
                 }
             }
         };
         if (rpc_mode) {
             boost::asio::co_spawn(io, print_rpc_response(http_client), on_complete);
         } else {
-            boost::asio::co_spawn(io, print_websocket_messages(ws_client), on_complete);
+            boost::asio::co_spawn(io, gateway.run(), on_complete);
         }
         io.run();
         return exit_code;

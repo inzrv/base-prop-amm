@@ -14,10 +14,15 @@ target_compile_features(market-maker-network PUBLIC cxx_std_20)
 target_link_libraries(market-maker-network PUBLIC
     Boost::headers OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 
-add_executable(market-maker src/main.cpp)
-target_link_libraries(market-maker PRIVATE market-maker-network)
+add_library(market-maker-binance
+    src/exchanges/binance/binance_gateway.cpp
+    src/exchanges/binance/detail/messages.cpp)
+target_link_libraries(market-maker-binance PUBLIC market-maker-network)
 
-foreach(target market-maker market-maker-network)
+add_executable(market-maker src/main.cpp)
+target_link_libraries(market-maker PRIVATE market-maker-binance)
+
+foreach(target market-maker market-maker-network market-maker-binance)
     set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
@@ -33,8 +38,13 @@ if(BUILD_TESTING)
     target_compile_definitions(tls-client-test PRIVATE
         MARKET_MAKER_TEST_TLS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/tls")
     add_executable(connection-helpers-test tests/connection_helpers_test.cpp)
+    add_executable(binance-messages-test tests/binance_messages_test.cpp)
+    target_link_libraries(binance-messages-test PRIVATE market-maker-binance)
+    add_executable(binance-gateway-test tests/binance_gateway_test.cpp)
+    target_link_libraries(binance-gateway-test PRIVATE market-maker-binance)
     include(GoogleTest)
-    foreach(target ws-client-test http-client-test tls-client-test connection-helpers-test)
+    foreach(target ws-client-test http-client-test tls-client-test connection-helpers-test
+                   binance-messages-test binance-gateway-test)
         target_link_libraries(${target} PRIVATE market-maker-network GTest::gtest_main)
         set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

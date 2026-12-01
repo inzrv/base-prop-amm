@@ -1,9 +1,20 @@
 # Market maker
 
 C++20 service for off-chain pricing and on-chain quote updates.
-Connects to a WebSocket or sends an HTTP JSON-RPC request and prints the response.
+Prints Binance Spot best bid/ask quotes or an HTTP JSON-RPC response.
 
 Set endpoints in `src/config.hpp` (defaults: Binance ETHUSDT and Anvil at `http://anvil:8545`).
+
+`BinanceGateway` owns the WebSocket client. Its raw `/ws/<symbol>@bookTicker` URL
+selects the subscription. `run()` delivers owning `QuoteUpdate` and `ConnectionEvent`
+values directly to the callback on the I/O thread; callbacks may call `stop()`.
+Keep the gateway alive until `run()` completes. Prices and quantities retain their
+exact decimal strings. `received_at` is local monotonic time.
+
+Connection loss reconnects with capped backoff. Invalid messages, rejected
+handshakes, and callback exceptions terminate `run()`. `connected` describes the
+transport; wait for a quote before using prices, and invalidate them on
+`disconnected` or `stopped`. Observe `run()` failures as well.
 
 ## Build and run
 
