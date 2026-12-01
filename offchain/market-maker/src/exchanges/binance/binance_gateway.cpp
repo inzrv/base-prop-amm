@@ -35,6 +35,7 @@ Disconnection transport_failure(const boost::system::system_error& error)
     result.event.message = error.what();
     if (error.code() == asio::error::operation_aborted ||
         error.code() == boost::beast::websocket::error::upgrade_declined ||
+        error.code() == boost::beast::websocket::error::message_too_big ||
         error.code().category() == asio::error::get_ssl_category()) {
         result.fatal_error = std::current_exception();
     }

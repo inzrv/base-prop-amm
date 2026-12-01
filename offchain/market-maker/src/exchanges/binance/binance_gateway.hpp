@@ -34,8 +34,8 @@ public:
     // alive until run() completes, and keep the I/O context alive longer.
     // Callbacks run synchronously and may call stop(); avoid lengthy work.
     // Transport loss, including TLS truncation, reconnects with capped backoff.
-    // Invalid data, rejected WebSocket handshakes, TLS handshake SSL errors,
-    // and callback exceptions terminate run().
+    // Invalid or oversized messages, rejected WebSocket handshakes, TLS handshake
+    // SSL errors, and callback exceptions terminate run().
     boost::asio::awaitable<void> run() &;
 
     // Cancel a connection/read or reconnect delay. run() then completes normally.

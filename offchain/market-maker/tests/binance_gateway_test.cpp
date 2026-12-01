@@ -633,6 +633,64 @@ TEST_F(BinanceGatewayLoopback, StopFromDisconnectedCallbackOverridesFatalError)
                                    GatewayState::stopped}));
 }
 
+TEST_F(BinanceGatewayLoopback, MessageSizeViolationFailsWithoutReconnect)
+{
+    std::vector<GatewayState> states;
+    std::vector<ConnectionEvent> failures;
+    unsigned connection_attempts = 0;
+    unsigned quote_count = 0;
+    WithPeer(
+        [](tcp::socket socket) {
+            ServerStream stream(std::move(socket));
+            accept_feed(stream);
+            stream.write(asio::buffer(std::string(first_quote)));
+            beast::flat_buffer buffer;
+            beast::error_code error;
+            // Complete the close handshake initiated by the client's size limit.
+            stream.read(buffer, error);
+            EXPECT_TRUE(error == websocket::error::closed || error == asio::error::eof ||
+                        error == asio::error::connection_reset);
+        },
+        [&] {
+            asio::io_context context;
+            auto options = test_options();
+            options.ws_options.max_message_size = 1;
+            BinanceGateway gateway(
+                endpoint(),
+                [&](MarketDataEvent event) {
+                    record_state(event, states);
+                    if (std::holds_alternative<QuoteUpdate>(event)) {
+                        ++quote_count;
+                    }
+                    if (auto* connection = std::get_if<ConnectionEvent>(&event)) {
+                        if (connection->state == GatewayState::connecting &&
+                            ++connection_attempts > 1) {
+                            // Fail promptly if the error is mistakenly retried.
+                            gateway.stop();
+                            ADD_FAILURE() << "Message size violation triggered a reconnect";
+                        }
+                        if (connection->state == GatewayState::disconnected) {
+                            failures.push_back(std::move(*connection));
+                        }
+                    }
+                },
+                options);
+            try {
+                run_gateway(context, gateway);
+                ADD_FAILURE() << "Message size violation did not terminate the gateway";
+            } catch (const boost::system::system_error& error) {
+                EXPECT_EQ(error.code(), websocket::error::message_too_big);
+            }
+            EXPECT_FALSE(gateway.is_running());
+        });
+    EXPECT_EQ(connection_attempts, 1u);
+    EXPECT_EQ(quote_count, 0u);
+    EXPECT_EQ(states, (std::vector{GatewayState::connecting, GatewayState::connected,
+                                   GatewayState::disconnected}));
+    ASSERT_EQ(failures.size(), 1u);
+    EXPECT_EQ(failures.front().error, websocket::error::message_too_big);
+}
+
 TEST_F(BinanceGatewayLoopback, RejectsBinaryMarketData)
 {
     std::vector<GatewayState> states;
