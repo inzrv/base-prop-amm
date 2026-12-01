@@ -1,0 +1,17 @@
+{
+  "binance": {
+    "websocket": {
+      "host": "stream.binance.com",
+      "port": 9443,
+      "target": "/ws/ethusdt@bookTicker",
+      "tls": true,
+      "connect_timeout_ms": 30000,
+      "idle_timeout_ms": 60000,
+      "max_message_size_bytes": 1048576
+    },
+    "reconnect": {
+      "initial_delay_ms": 1000,
+      "max_delay_ms": 30000
+    }
+  }
+}

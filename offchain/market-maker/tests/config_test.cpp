@@ -1,0 +1,314 @@
+#include "config.hpp"
+
+#include <gtest/gtest.h>
+
+#include <boost/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+namespace config = market_maker::config;
+namespace fs = std::filesystem;
+namespace json = boost::json;
+using namespace std::chrono_literals;
+
+namespace {
+
+constexpr std::string_view valid_config = R"({
+    "binance": {
+        "websocket": {
+            "host": "localhost", "port": 8765, "target": "/ws/custom@bookTicker",
+            "tls": false, "connect_timeout_ms": 1500, "idle_timeout_ms": 2700,
+            "max_message_size_bytes": 131071
+        },
+        "reconnect": {"initial_delay_ms": 25, "max_delay_ms": 85}
+    }
+})";
+
+constexpr std::array object_paths{"", "/binance", "/binance/websocket", "/binance/reconnect"};
+constexpr std::array number_paths{"/binance/websocket/port",
+                                  "/binance/websocket/connect_timeout_ms",
+                                  "/binance/websocket/idle_timeout_ms",
+                                  "/binance/websocket/max_message_size_bytes",
+                                  "/binance/reconnect/initial_delay_ms",
+                                  "/binance/reconnect/max_delay_ms"};
+constexpr std::array duration_paths{
+    "/binance/websocket/connect_timeout_ms", "/binance/websocket/idle_timeout_ms",
+    "/binance/reconnect/initial_delay_ms", "/binance/reconnect/max_delay_ms"};
+
+std::string field_name(std::string_view pointer)
+{
+    if (pointer.empty()) {
+        return "$";
+    }
+    std::string name(pointer.substr(1));
+    std::replace(name.begin(), name.end(), '/', '.');
+    return name;
+}
+
+class ConfigFile : public testing::Test {
+protected:
+    void SetUp() override
+    {
+        const auto pattern = (fs::temp_directory_path() / "market-maker-config-XXXXXX").string();
+        std::vector<char> name(pattern.begin(), pattern.end());
+        name.push_back('\0');
+        const char* created = ::mkdtemp(name.data());
+        ASSERT_NE(created, nullptr) << "Cannot create temporary directory: " << errno;
+        directory_ = created;
+        path_ = directory_ / "market-maker.json";
+    }
+
+    void TearDown() override
+    {
+        if (!directory_.empty()) {
+            std::error_code ignored;
+            fs::remove_all(directory_, ignored);
+        }
+    }
+
+    void Write(std::string_view contents) const
+    {
+        std::ofstream output;
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        output.open(path_, std::ios::binary | std::ios::trunc);
+        output << contents;
+        output.close();
+    }
+
+    void ExpectError(const fs::path& path, std::string_view field) const
+    {
+        try {
+            config::load(path);
+            ADD_FAILURE() << "Invalid configuration was accepted";
+        } catch (const std::runtime_error& error) {
+            const std::string message(error.what());
+            EXPECT_NE(message.find(path.string()), std::string::npos) << message;
+            EXPECT_NE(message.find(field), std::string::npos) << message;
+        }
+    }
+
+    void ExpectInvalid(const json::value& document, std::string_view pointer) const
+    {
+        Write(json::serialize(document));
+        ExpectError(path_, field_name(pointer));
+    }
+
+    fs::path directory_;
+    fs::path path_;
+};
+
+TEST_F(ConfigFile, LoadsEveryFieldWithoutReplacingCustomValuesWithDefaults)
+{
+    Write(valid_config);
+    const auto options = config::load(path_);
+    EXPECT_EQ(options.binance_endpoint.host, "localhost");
+    EXPECT_EQ(options.binance_endpoint.port, "8765");
+    EXPECT_EQ(options.binance_endpoint.target, "/ws/custom@bookTicker");
+    EXPECT_FALSE(options.binance_endpoint.tls);
+    EXPECT_EQ(options.binance_options.ws_options.connect_timeout, 1500ms);
+    EXPECT_EQ(options.binance_options.ws_options.idle_timeout, 2700ms);
+    EXPECT_EQ(options.binance_options.ws_options.max_message_size, 131071u);
+    EXPECT_EQ(options.binance_options.reconnect_delay, 25ms);
+    EXPECT_EQ(options.binance_options.max_reconnect_delay, 85ms);
+}
+
+TEST(Config, LoadsShippedConfiguration)
+{
+    EXPECT_NO_THROW(config::load(MARKET_MAKER_TEST_CONFIG_FILE));
+}
+
+TEST_F(ConfigFile, RejectsMissingFilesAndDirectories)
+{
+    ExpectError(path_, "$");
+    ExpectError(directory_, "$");
+}
+
+TEST_F(ConfigFile, RejectsUnreadableFile)
+{
+    Write(valid_config);
+    fs::permissions(path_, fs::perms::none);
+    if (std::ifstream probe(path_); probe.is_open()) {
+        GTEST_SKIP() << "Current user can read files without read permissions";
+    }
+    ExpectError(path_, "$");
+}
+
+TEST_F(ConfigFile, RejectsEmptyMalformedAndOversizedFiles)
+{
+    const std::array<std::string, 7> cases{"",
+                                           " \n\t",
+                                           "{",
+                                           "{\"binance\":}",
+                                           std::string(valid_config) + " trailing",
+                                           std::string(valid_config) + "{}",
+                                           std::string(1024 * 1024 + 1, ' ')};
+    for (const auto& contents : cases) {
+        SCOPED_TRACE("File size: " + std::to_string(contents.size()));
+        Write(contents);
+        ExpectError(path_, "$");
+    }
+}
+
+TEST_F(ConfigFile, RejectsUnknownFieldsAtEveryObjectLevel)
+{
+    for (const std::string pointer : object_paths) {
+        SCOPED_TRACE(pointer);
+        auto document = json::parse(valid_config);
+        document.at_pointer(pointer).as_object()["unexpected"] = true;
+        ExpectInvalid(document, pointer + "/unexpected");
+    }
+}
+
+TEST_F(ConfigFile, RequiresEveryDeclaredField)
+{
+    for (const std::string pointer :
+         {"/binance", "/binance/websocket", "/binance/reconnect", "/binance/websocket/host",
+          "/binance/websocket/port", "/binance/websocket/target", "/binance/websocket/tls",
+          "/binance/websocket/connect_timeout_ms", "/binance/websocket/idle_timeout_ms",
+          "/binance/websocket/max_message_size_bytes", "/binance/reconnect/initial_delay_ms",
+          "/binance/reconnect/max_delay_ms"}) {
+        SCOPED_TRACE(pointer);
+        auto document = json::parse(valid_config);
+        const auto separator = pointer.rfind('/');
+        document.at_pointer(pointer.substr(0, separator))
+            .as_object()
+            .erase(pointer.substr(separator + 1));
+        ExpectInvalid(document, pointer);
+    }
+}
+
+TEST_F(ConfigFile, RequiresObjectsAtEverySchemaLevel)
+{
+    for (const std::string pointer : object_paths) {
+        for (const std::string value : {"null", "[]", "true", "42", R"("object")"}) {
+            SCOPED_TRACE(testing::Message() << pointer << " = " << value);
+            auto document = json::parse(valid_config);
+            document.at_pointer(pointer) = json::parse(value);
+            ExpectInvalid(document, pointer);
+        }
+    }
+}
+
+TEST_F(ConfigFile, RejectsNonIntegerNumbersInsteadOfCoercingThem)
+{
+    for (const std::string pointer : number_paths) {
+        for (const std::string value :
+             {"true", "false", "1.0", "1.5", "1e3", R"("123")", "null", "[]", "{}"}) {
+            SCOPED_TRACE(testing::Message() << pointer << " = " << value);
+            auto document = json::parse(valid_config);
+            document.at_pointer(pointer) = json::parse(value);
+            ExpectInvalid(document, pointer);
+        }
+    }
+}
+
+TEST_F(ConfigFile, RequiresStringsAndAnActualBoolean)
+{
+    for (const std::string pointer : {"/binance/websocket/host", "/binance/websocket/target"}) {
+        for (const std::string value : {"true", "123", "null", "[]", "{}"}) {
+            SCOPED_TRACE(testing::Message() << pointer << " = " << value);
+            auto document = json::parse(valid_config);
+            document.at_pointer(pointer) = json::parse(value);
+            ExpectInvalid(document, pointer);
+        }
+    }
+    for (const std::string value : {R"("true")", "0", "1", "null", "[]", "{}"}) {
+        SCOPED_TRACE(value);
+        auto document = json::parse(valid_config);
+        document.at_pointer("/binance/websocket/tls") = json::parse(value);
+        ExpectInvalid(document, "/binance/websocket/tls");
+    }
+}
+
+TEST_F(ConfigFile, RejectsNonpositiveNumbersAndIntegerOverflow)
+{
+    for (const std::string pointer : number_paths) {
+        for (const std::string value : {"0", "-1", "18446744073709551616"}) {
+            SCOPED_TRACE(testing::Message() << pointer << " = " << value);
+            auto document = json::parse(valid_config);
+            document.at_pointer(pointer) = json::parse(value);
+            ExpectInvalid(document, pointer);
+        }
+    }
+}
+
+TEST_F(ConfigFile, EnforcesPortTimeoutAndReconnectBounds)
+{
+    auto document = json::parse(valid_config);
+    document.at_pointer("/binance/websocket/port") = 65536;
+    ExpectInvalid(document, "/binance/websocket/port");
+    for (const std::string pointer : duration_paths) {
+        SCOPED_TRACE(pointer);
+        document = json::parse(valid_config);
+        document.at_pointer(pointer) = 86400001;
+        ExpectInvalid(document, pointer);
+    }
+    document = json::parse(valid_config);
+    document.at_pointer("/binance/reconnect/max_delay_ms") = 24;
+    ExpectInvalid(document, "/binance/reconnect/max_delay_ms");
+}
+
+TEST_F(ConfigFile, AcceptsInclusiveNumericBounds)
+{
+    auto document = json::parse(valid_config);
+    for (const auto* pointer : number_paths) {
+        document.at_pointer(pointer) = 1;
+    }
+    Write(json::serialize(document));
+    const auto minimum = config::load(path_);
+    EXPECT_EQ(minimum.binance_endpoint.port, "1");
+    EXPECT_EQ(minimum.binance_options.ws_options.connect_timeout, 1ms);
+    EXPECT_EQ(minimum.binance_options.ws_options.idle_timeout, 1ms);
+    EXPECT_EQ(minimum.binance_options.ws_options.max_message_size, 1u);
+    EXPECT_EQ(minimum.binance_options.reconnect_delay, 1ms);
+    EXPECT_EQ(minimum.binance_options.max_reconnect_delay, 1ms);
+
+    document.at_pointer("/binance/websocket/port") = 65535;
+    for (const auto* pointer : duration_paths) {
+        document.at_pointer(pointer) = 86400000;
+    }
+    document.at_pointer("/binance/websocket/max_message_size_bytes") =
+        static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max());
+    Write(json::serialize(document));
+    const auto maximum = config::load(path_);
+    EXPECT_EQ(maximum.binance_endpoint.port, "65535");
+    EXPECT_EQ(maximum.binance_options.ws_options.connect_timeout, 24h);
+    EXPECT_EQ(maximum.binance_options.ws_options.idle_timeout, 24h);
+    EXPECT_EQ(maximum.binance_options.ws_options.max_message_size,
+              std::numeric_limits<std::size_t>::max());
+    EXPECT_EQ(maximum.binance_options.reconnect_delay, 24h);
+    EXPECT_EQ(maximum.binance_options.max_reconnect_delay, 24h);
+}
+
+TEST_F(ConfigFile, RejectsMalformedHostsAndTargets)
+{
+    for (const std::string host :
+         {"", "wss://localhost", "local host", "[::1]", "localhost/path", "localhost\n"}) {
+        SCOPED_TRACE(host);
+        auto document = json::parse(valid_config);
+        document.at_pointer("/binance/websocket/host") = host;
+        ExpectInvalid(document, "/binance/websocket/host");
+    }
+    for (const std::string target :
+         {"", "ws/stream", "/ws/stream#fragment", "/bad path", "/\r\n"}) {
+        SCOPED_TRACE(target);
+        auto document = json::parse(valid_config);
+        document.at_pointer("/binance/websocket/target") = target;
+        ExpectInvalid(document, "/binance/websocket/target");
+    }
+}
+
+} // namespace

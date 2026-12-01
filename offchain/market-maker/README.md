@@ -12,6 +12,13 @@ Inside `dev`, from the repository root:
 ./build/market-maker/market-maker
 ```
 
+Connection settings are loaded once at startup from `offchain/market-maker/config.json`,
+relative to the working directory. To use another file:
+
+```sh
+./build/market-maker/market-maker --config /path/to/config.json
+```
+
 The build script checks formatting, builds the project, and runs `clang-tidy`.
 Formatting violations fail the build; `clang-tidy` warnings are nonfatal.
 

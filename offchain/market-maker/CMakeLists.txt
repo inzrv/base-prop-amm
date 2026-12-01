@@ -5,6 +5,10 @@ find_package(Boost 1.81 REQUIRED CONFIG)
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 
+add_library(market-maker-json src/json.cpp)
+target_link_libraries(market-maker-json PUBLIC Boost::headers)
+target_compile_features(market-maker-json PUBLIC cxx_std_20)
+
 add_library(market-maker-network
     src/network/detail/connection.cpp
     src/network/ws_client.cpp
@@ -17,15 +21,16 @@ target_link_libraries(market-maker-network PUBLIC
 add_library(market-maker-binance
     src/exchanges/binance/binance_gateway.cpp
     src/exchanges/binance/detail/messages.cpp)
-target_link_libraries(market-maker-binance PUBLIC market-maker-network)
+target_link_libraries(market-maker-binance PUBLIC market-maker-network PRIVATE market-maker-json)
 
-add_library(market-maker-application src/application.cpp)
-target_link_libraries(market-maker-application PUBLIC market-maker-binance)
+add_library(market-maker-application src/application.cpp src/config.cpp)
+target_link_libraries(market-maker-application PUBLIC market-maker-binance PRIVATE market-maker-json)
 
 add_executable(market-maker src/main.cpp)
 target_link_libraries(market-maker PRIVATE market-maker-application)
 
-foreach(target market-maker market-maker-network market-maker-binance market-maker-application)
+foreach(target market-maker market-maker-network market-maker-json market-maker-binance
+               market-maker-application)
     set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
@@ -50,9 +55,13 @@ if(BUILD_TESTING)
     target_link_libraries(binance-gateway-test PRIVATE market-maker-binance)
     add_executable(application-test tests/application_test.cpp)
     target_link_libraries(application-test PRIVATE market-maker-application)
+    add_executable(config-test tests/config_test.cpp)
+    target_link_libraries(config-test PRIVATE market-maker-application)
+    target_compile_definitions(config-test PRIVATE
+        MARKET_MAKER_TEST_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/config.json")
     include(GoogleTest)
     foreach(target ws-client-test http-client-test tls-client-test connection-helpers-test
-                   binance-messages-test binance-gateway-test application-test)
+                   binance-messages-test binance-gateway-test application-test config-test)
         target_link_libraries(${target} PRIVATE GTest::gtest_main)
         set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

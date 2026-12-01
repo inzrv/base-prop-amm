@@ -1,7 +1,6 @@
 #include "messages.hpp"
 
-// Compile Boost.JSON once without requiring a separately installed binary library.
-#include <boost/json/src.hpp>
+#include <boost/json.hpp>
 
 #include <algorithm>
 #include <stdexcept>

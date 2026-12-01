@@ -1,0 +1,200 @@
+#include "config.hpp"
+
+#include "network/detail/connection.hpp"
+
+#include <boost/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <fstream>
+#include <initializer_list>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace market_maker::config {
+namespace {
+
+namespace json = boost::json;
+
+constexpr std::size_t max_file_size = std::size_t{1024} * 1024;
+// One day keeps conversions to timer clock durations comfortably in range.
+constexpr std::uint64_t max_duration_ms = 86'400'000;
+
+[[noreturn]] void fail(const std::filesystem::path& path, std::string_view field,
+                       std::string_view message)
+{
+    throw std::runtime_error("Configuration '" + path.string() + "', field '" + std::string(field) +
+                             "': " + std::string(message));
+}
+
+std::string field_path(std::string_view parent, std::string_view field)
+{
+    return parent == "$" ? std::string(field) : std::string(parent) + '.' + std::string(field);
+}
+
+std::string read_file(const std::filesystem::path& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        fail(path, "$", "cannot open configuration file");
+    }
+    // Read one extra byte to detect oversized files without trusting file metadata.
+    std::string contents(max_file_size + 1, '\0');
+    input.read(contents.data(), static_cast<std::streamsize>(contents.size()));
+    if (input.bad() || (input.fail() && !input.eof())) {
+        fail(path, "$", "cannot read configuration file");
+    }
+    const auto size = static_cast<std::size_t>(input.gcount());
+    if (size > max_file_size) {
+        fail(path, "$", "configuration file exceeds 1 MiB");
+    }
+    contents.resize(size);
+    return contents;
+}
+
+const json::object& object(const json::value& value, const std::filesystem::path& path,
+                           std::string_view field,
+                           std::initializer_list<std::string_view> allowed_fields)
+{
+    if (!value.is_object()) {
+        fail(path, field, "must be an object");
+    }
+    const auto& result = value.as_object();
+    for (const auto& entry : result) {
+        const std::string_view key(entry.key().data(), entry.key().size());
+        if (std::find(allowed_fields.begin(), allowed_fields.end(), key) == allowed_fields.end()) {
+            fail(path, field_path(field, key), "unknown field");
+        }
+    }
+    return result;
+}
+
+const json::value& required(const json::object& object, const char* field,
+                            const std::filesystem::path& path, std::string_view parent)
+{
+    const auto* value = object.if_contains(field);
+    if (!value) {
+        fail(path, field_path(parent, field), "required field is missing");
+    }
+    return *value;
+}
+
+std::string text_field(const json::object& object, const char* field,
+                       const std::filesystem::path& path, std::string_view parent)
+{
+    const auto& value = required(object, field, path, parent);
+    if (!value.is_string()) {
+        fail(path, field_path(parent, field), "must be a string");
+    }
+    const auto& text = value.as_string();
+    return {text.data(), text.size()};
+}
+
+bool boolean_field(const json::object& object, const char* field, const std::filesystem::path& path,
+                   std::string_view parent)
+{
+    const auto& value = required(object, field, path, parent);
+    if (!value.is_bool()) {
+        fail(path, field_path(parent, field), "must be a boolean");
+    }
+    return value.as_bool();
+}
+
+std::uint64_t positive_integer(const json::object& object, const char* field,
+                               const std::filesystem::path& path, std::string_view parent,
+                               std::uint64_t maximum)
+{
+    const auto& value = required(object, field, path, parent);
+    std::uint64_t number = 0;
+    if (value.is_uint64()) {
+        number = value.as_uint64();
+    } else if (value.is_int64() && value.as_int64() > 0) {
+        number = static_cast<std::uint64_t>(value.as_int64());
+    }
+    if (number == 0 || number > maximum) {
+        fail(path, field_path(parent, field),
+             "must be an integer between 1 and " + std::to_string(maximum));
+    }
+    return number;
+}
+
+std::chrono::milliseconds duration_field(const json::object& object, const char* field,
+                                         const std::filesystem::path& path, std::string_view parent)
+{
+    const auto value = positive_integer(object, field, path, parent, max_duration_ms);
+    return std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(value));
+}
+
+void validate_endpoint(const network::WsEndpoint& endpoint, const std::filesystem::path& path)
+{
+    // Validate host and target separately to attribute an error to its exact field.
+    try {
+        network::detail::validate_endpoint(endpoint.host, endpoint.port, "/", "WebSocket");
+    } catch (const std::invalid_argument& error) {
+        fail(path, "binance.websocket.host", error.what());
+    }
+    try {
+        network::detail::validate_endpoint(endpoint.host, endpoint.port, endpoint.target,
+                                           "WebSocket");
+    } catch (const std::invalid_argument& error) {
+        fail(path, "binance.websocket.target", error.what());
+    }
+}
+
+} // namespace
+
+ApplicationOptions load(const std::filesystem::path& path)
+{
+    const auto contents = read_file(path);
+    boost::system::error_code error;
+    const auto value = json::parse(json::string_view(contents.data(), contents.size()), error);
+    if (error) {
+        fail(path, "$", "invalid JSON: " + error.message());
+    }
+    const auto& root = object(value, path, "$", {"binance"});
+    const auto& binance =
+        object(required(root, "binance", path, "$"), path, "binance", {"websocket", "reconnect"});
+    constexpr std::string_view ws_path = "binance.websocket";
+    constexpr std::string_view reconnect_path = "binance.reconnect";
+    const auto& websocket = object(required(binance, "websocket", path, "binance"), path, ws_path,
+                                   {"host", "port", "target", "tls", "connect_timeout_ms",
+                                    "idle_timeout_ms", "max_message_size_bytes"});
+    const auto& reconnect = object(required(binance, "reconnect", path, "binance"), path,
+                                   reconnect_path, {"initial_delay_ms", "max_delay_ms"});
+
+    ApplicationOptions options{
+        .binance_endpoint =
+            {
+                .host = text_field(websocket, "host", path, ws_path),
+                .port = std::to_string(positive_integer(websocket, "port", path, ws_path, 65535)),
+                .target = text_field(websocket, "target", path, ws_path),
+                .tls = boolean_field(websocket, "tls", path, ws_path),
+            },
+        .binance_options =
+            {
+                .ws_options =
+                    {
+                        .connect_timeout =
+                            duration_field(websocket, "connect_timeout_ms", path, ws_path),
+                        .idle_timeout = duration_field(websocket, "idle_timeout_ms", path, ws_path),
+                        .max_message_size = static_cast<std::size_t>(
+                            positive_integer(websocket, "max_message_size_bytes", path, ws_path,
+                                             std::numeric_limits<std::size_t>::max())),
+                    },
+                .reconnect_delay =
+                    duration_field(reconnect, "initial_delay_ms", path, reconnect_path),
+                .max_reconnect_delay =
+                    duration_field(reconnect, "max_delay_ms", path, reconnect_path),
+            },
+    };
+    if (options.binance_options.max_reconnect_delay < options.binance_options.reconnect_delay) {
+        fail(path, "binance.reconnect.max_delay_ms", "must be at least initial_delay_ms");
+    }
+    validate_endpoint(options.binance_endpoint, path);
+    return options;
+}
+
+} // namespace market_maker::config
