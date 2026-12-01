@@ -1,7 +1,6 @@
 #pragma once
 
-#include "network/ws_client.hpp"
-#include "network/http_client.hpp"
+#include "application.hpp"
 
 namespace market_maker::config {
 
@@ -16,13 +15,11 @@ inline network::WsEndpoint binance_websocket_endpoint()
     };
 }
 
-inline network::HttpEndpoint http_endpoint()
+inline ApplicationOptions application_options()
 {
     return {
-        .host = "anvil",
-        .port = "8545",
-        .target = "/",
-        .tls = false,
+        .binance_endpoint = binance_websocket_endpoint(),
+        .binance_options = {},
     };
 }
 

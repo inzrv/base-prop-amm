@@ -1,0 +1,190 @@
+#include "application.hpp"
+
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/error.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/system/system_error.hpp>
+
+#include <csignal>
+#include <cstdlib>
+#include <stdexcept>
+#include <utility>
+#include <variant>
+
+namespace market_maker {
+namespace {
+
+namespace asio = boost::asio;
+using market_data::ConnectionEvent;
+using market_data::GatewayState;
+using market_data::QuoteUpdate;
+
+const char* state_name(GatewayState state)
+{
+    switch (state) {
+    case GatewayState::connecting:
+        return "connecting";
+    case GatewayState::connected:
+        return "connected";
+    case GatewayState::disconnected:
+        return "disconnected";
+    case GatewayState::stopped:
+        return "stopped";
+    }
+    return "unknown";
+}
+
+} // namespace
+
+Application::Application(ApplicationOptions options, std::ostream& output, std::ostream& errors)
+    : signals_(io_, SIGINT, SIGTERM), output_(output), errors_(errors),
+      gateway_(
+          std::move(options.binance_endpoint),
+          [this](market_data::MarketDataEvent event) { on_market_event(std::move(event)); },
+          options.binance_options)
+{
+}
+
+asio::io_context::executor_type Application::executor() noexcept
+{
+    return io_.get_executor();
+}
+
+const std::optional<QuoteUpdate>& Application::latest_quote() const noexcept
+{
+    return latest_quote_;
+}
+
+void Application::stop()
+{
+    asio::post(io_, [this] { request_stop(); });
+}
+
+void Application::request_stop()
+{
+    if (state_ == State::finished) {
+        return;
+    }
+    state_ = State::stopping;
+    latest_quote_.reset();
+    gateway_.stop();
+    signals_.cancel();
+}
+
+bool Application::is_expected_cancellation(const std::exception_ptr& error) const
+{
+    if (state_ != State::stopping) {
+        return false;
+    }
+    try {
+        std::rethrow_exception(error);
+    } catch (const boost::system::system_error& exception) {
+        return exception.code() == asio::error::operation_aborted;
+    } catch (...) {
+        return false;
+    }
+}
+
+void Application::on_complete(std::exception_ptr error)
+{
+    if (error && !is_expected_cancellation(error) && !failure_) {
+        failure_ = error;
+    }
+    request_stop();
+}
+
+int Application::run()
+{
+    if (state_ != State::created) {
+        throw std::logic_error("Application run may only be called once");
+    }
+    state_ = State::running;
+    try {
+        signals_.async_wait([this](boost::system::error_code error, int) {
+            if (error == asio::error::operation_aborted) {
+                return;
+            }
+            if (error) {
+                on_complete(std::make_exception_ptr(boost::system::system_error(error)));
+            } else {
+                request_stop();
+            }
+        });
+        asio::co_spawn(io_, run_gateway(),
+                       [this](std::exception_ptr error) { on_complete(error); });
+    } catch (...) {
+        failure_ = std::current_exception();
+        request_stop();
+    }
+
+    // A handler posted by another component may throw. Cancel owned operations
+    // and resume dispatching so their coroutine frames finish before destruction.
+    for (;;) {
+        try {
+            io_.run();
+            break;
+        } catch (...) {
+            if (!failure_) {
+                failure_ = std::current_exception();
+            }
+            request_stop();
+        }
+    }
+    latest_quote_.reset();
+    state_ = State::finished;
+    return report_result();
+}
+
+asio::awaitable<void> Application::run_gateway()
+{
+    // A stop queued before run() must prevent starting any network operation.
+    if (state_ != State::running) {
+        co_return;
+    }
+    co_await gateway_.run();
+}
+
+void Application::on_market_event(market_data::MarketDataEvent event)
+{
+    if (auto* quote = std::get_if<QuoteUpdate>(&event)) {
+        process_quote(std::move(*quote));
+        return;
+    }
+    const auto& connection = std::get<ConnectionEvent>(event);
+    if (connection.state != GatewayState::connected) {
+        latest_quote_.reset();
+    }
+    errors_ << "Binance " << state_name(connection.state);
+    if (!connection.message.empty()) {
+        errors_ << ": " << connection.message;
+    }
+    errors_ << '\n';
+}
+
+void Application::process_quote(QuoteUpdate quote)
+{
+    latest_quote_ = std::move(quote);
+    const auto& current = latest_quote_.value();
+    // Coordinate price calculation and asynchronous pool updates from this point.
+    output_ << current.symbol << " bid=" << current.bid_price << " qty=" << current.bid_quantity
+            << " ask=" << current.ask_price << " qty=" << current.ask_quantity
+            << " update=" << current.update_id << '\n'
+            << std::flush;
+}
+
+int Application::report_result()
+{
+    if (!failure_) {
+        return EXIT_SUCCESS;
+    }
+    try {
+        std::rethrow_exception(failure_);
+    } catch (const std::exception& exception) {
+        errors_ << "Binance gateway failed: " << exception.what() << '\n';
+    } catch (...) {
+        errors_ << "Binance gateway failed with an unknown exception\n";
+    }
+    return EXIT_FAILURE;
+}
+
+} // namespace market_maker
