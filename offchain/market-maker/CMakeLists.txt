@@ -29,8 +29,10 @@ add_library(market-maker-binance
     src/exchanges/binance/detail/messages.cpp)
 target_link_libraries(market-maker-binance PUBLIC market-maker-network PRIVATE market-maker-json)
 
-add_library(market-maker-base src/chains/base/base_gateway.cpp)
-target_link_libraries(market-maker-base PUBLIC market-maker-network)
+add_library(market-maker-base
+    src/chains/base/base_gateway.cpp
+    src/chains/base/detail/messages.cpp)
+target_link_libraries(market-maker-base PUBLIC market-maker-network PRIVATE market-maker-json)
 
 add_library(market-maker-application src/application.cpp src/config.cpp)
 target_link_libraries(market-maker-application PUBLIC market-maker-binance market-maker-base
@@ -64,6 +66,10 @@ if(BUILD_TESTING)
     target_link_libraries(binance-messages-test PRIVATE market-maker-binance)
     add_executable(binance-gateway-test tests/binance_gateway_test.cpp)
     target_link_libraries(binance-gateway-test PRIVATE market-maker-binance)
+    add_executable(base-messages-test tests/base_messages_test.cpp)
+    target_link_libraries(base-messages-test PRIVATE market-maker-base)
+    add_executable(base-gateway-test tests/base_gateway_test.cpp)
+    target_link_libraries(base-gateway-test PRIVATE market-maker-base)
     add_executable(application-test tests/application_test.cpp)
     target_link_libraries(application-test PRIVATE market-maker-application)
     add_executable(config-test tests/config_test.cpp)
@@ -75,7 +81,7 @@ if(BUILD_TESTING)
     include(GoogleTest)
     foreach(target ws-client-test http-client-test tls-client-test connection-helpers-test
                    binance-messages-test binance-gateway-test application-test config-test
-                   logging-test)
+                   logging-test base-messages-test base-gateway-test)
         target_link_libraries(${target} PRIVATE GTest::gtest_main)
         set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

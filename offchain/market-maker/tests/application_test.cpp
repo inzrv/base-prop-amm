@@ -10,6 +10,7 @@
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
+#include <boost/json.hpp>
 
 #include <array>
 #include <cerrno>
@@ -57,10 +58,16 @@ ApplicationOptions test_options(const std::string& port)
     ApplicationOptions options;
     options.binance_endpoint = {"127.0.0.1", port, "/ws/ethusdt@bookTicker", false};
     options.base_endpoint = {"127.0.0.1", port, "/", false};
+    options.base_ws_endpoint = {"127.0.0.1", port, "/", false};
     options.binance_options.ws_options.connect_timeout = 2s;
     options.binance_options.ws_options.idle_timeout = 2s;
     options.binance_options.reconnect_delay = 1ms;
     options.binance_options.max_reconnect_delay = 4ms;
+    options.base_options.ws_options.connect_timeout = 2s;
+    options.base_options.ws_options.idle_timeout = 2s;
+    options.base_options.subscribe_timeout = 2s;
+    options.base_options.reconnect_delay = 1ms;
+    options.base_options.max_reconnect_delay = 4ms;
     return options;
 }
 
@@ -78,6 +85,33 @@ void accept_feed(ServerStream& stream)
     EXPECT_EQ(request.target(), "/ws/ethusdt@bookTicker");
     EXPECT_TRUE(websocket::is_upgrade(request));
     stream.accept(request);
+}
+
+void accept_base_feed(ServerStream& stream, bool acknowledge = true)
+{
+    const auto request = read_request(stream.next_layer());
+    EXPECT_EQ(request.target(), "/");
+    EXPECT_TRUE(websocket::is_upgrade(request));
+    stream.accept(request);
+    beast::flat_buffer buffer;
+    stream.read(buffer);
+    const auto message = boost::json::parse(beast::buffers_to_string(buffer.data()));
+    const auto& subscription = message.as_object();
+    EXPECT_EQ(subscription.at("jsonrpc").as_string(), "2.0");
+    EXPECT_EQ(subscription.at("id").as_int64(), 1);
+    EXPECT_EQ(subscription.at("method").as_string(), "eth_subscribe");
+    ASSERT_EQ(subscription.at("params").as_array().size(), 1u);
+    EXPECT_EQ(subscription.at("params").as_array().front().as_string(), "newHeads");
+    if (acknowledge) {
+        stream.write(asio::buffer(std::string(R"({"jsonrpc":"2.0","id":1,"result":"0xfeed"})")));
+    }
+}
+
+std::string block_message(const std::string& number, char hash, char parent)
+{
+    return R"({"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0xfeed","result":{"number":")" +
+           number + R"(","hash":"0x)" + std::string(64, hash) + R"(","parentHash":"0x)" +
+           std::string(64, parent) + R"(","timestamp":"0x64"}}})";
 }
 
 void expect_peer_closed(tcp::socket& socket)
@@ -115,7 +149,9 @@ TEST(ApplicationLifecycle, StopBeforeRunPreventsStartupAndRunIsOneShot)
     application.stop();
     EXPECT_EQ(application.run(), EXIT_SUCCESS);
     EXPECT_FALSE(application.latest_quote().has_value());
+    EXPECT_FALSE(application.latest_block().has_value());
     EXPECT_EQ(logs.str().find("[binance]"), std::string::npos);
+    EXPECT_EQ(logs.str().find("[base]"), std::string::npos);
     EXPECT_EQ(logs.str().find("[error]"), std::string::npos);
     EXPECT_THROW(application.run(), std::logic_error);
 }
@@ -129,6 +165,9 @@ protected:
             acceptor_.open(tcp::v4());
             acceptor_.bind({asio::ip::address_v4::loopback(), 0});
             acceptor_.listen(asio::socket_base::max_listen_connections);
+            base_acceptor_.open(tcp::v4());
+            base_acceptor_.bind({asio::ip::address_v4::loopback(), 0});
+            base_acceptor_.listen(asio::socket_base::max_listen_connections);
         } catch (const boost::system::system_error& failure) {
             error = failure.code();
         }
@@ -137,11 +176,14 @@ protected:
         }
         ASSERT_FALSE(error) << error.message();
         port_ = std::to_string(acceptor_.local_endpoint().port());
+        base_port_ = std::to_string(base_acceptor_.local_endpoint().port());
     }
 
     ApplicationOptions options() const
     {
-        return test_options(port_);
+        auto result = test_options(port_);
+        result.base_ws_endpoint.port = base_port_;
+        return result;
     }
 
     void WithServer(const std::function<void()>& server_action,
@@ -181,9 +223,25 @@ protected:
         WithServer([&] { server_action(acceptor_.accept()); }, client_action);
     }
 
+    void WithFeeds(const std::function<void(ServerStream&, ServerStream&)>& server_action,
+                   const std::function<void()>& client_action)
+    {
+        WithServer(
+            [&] {
+                ServerStream binance(acceptor_.accept());
+                accept_feed(binance);
+                ServerStream base(base_acceptor_.accept());
+                accept_base_feed(base);
+                server_action(binance, base);
+            },
+            client_action);
+    }
+
     asio::io_context server_context_;
     tcp::acceptor acceptor_{server_context_};
+    tcp::acceptor base_acceptor_{server_context_};
     std::string port_;
+    std::string base_port_;
 };
 
 TEST_F(ApplicationLoopback, StoresQuoteOnRunThreadAndClearsItOnStop)
@@ -341,6 +399,184 @@ TEST_F(ApplicationLoopback, SigintCancelsPendingWebSocketRead)
         [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
     EXPECT_FALSE(application.latest_quote().has_value());
     EXPECT_NE(logs.str().find("ETHUSDT bid="), std::string::npos);
+    EXPECT_EQ(logs.str().find("failed"), std::string::npos);
+}
+
+TEST_F(ApplicationLoopback, StoresBlockAndQuoteOnRunThreadAndClearsBothOnStop)
+{
+    std::ostringstream logs;
+    Application application(options(), test_logger(logs));
+    const auto run_thread = std::this_thread::get_id();
+    const auto started_at = std::chrono::steady_clock::now();
+    bool inspected = false;
+    WithFeeds(
+        [&](ServerStream& binance, ServerStream& base) {
+            binance.write(asio::buffer(std::string(quote_message)));
+            ping_and_expect_pong(binance);
+            base.write(asio::buffer(block_message("0x64", 'a', '9')));
+            ping_and_expect_pong(base);
+            asio::post(application.executor(), [&] {
+                EXPECT_EQ(std::this_thread::get_id(), run_thread);
+                EXPECT_TRUE(application.latest_quote().has_value());
+                if (const auto& block = application.latest_block(); block.has_value()) {
+                    EXPECT_EQ(block->number, 100u);
+                    EXPECT_EQ(block->hash, "0x" + std::string(64, 'a'));
+                    EXPECT_EQ(block->parent_hash, "0x" + std::string(64, '9'));
+                    EXPECT_EQ(block->timestamp, 100u);
+                    EXPECT_GE(block->received_at, started_at);
+                    EXPECT_LE(block->received_at, std::chrono::steady_clock::now());
+                    inspected = true;
+                } else {
+                    ADD_FAILURE() << "Received block was not retained";
+                }
+                application.stop();
+            });
+            expect_peer_closed(binance.next_layer());
+            expect_peer_closed(base.next_layer());
+        },
+        [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
+    EXPECT_TRUE(inspected);
+    EXPECT_FALSE(application.latest_quote().has_value());
+    EXPECT_FALSE(application.latest_block().has_value());
+    EXPECT_NE(logs.str().find("[debug] [base] Block number=100"), std::string::npos);
+    EXPECT_NE(logs.str().find("[info] [base] connected"), std::string::npos);
+    EXPECT_EQ(logs.str().find("failed"), std::string::npos);
+}
+
+TEST_F(ApplicationLoopback, BaseProtocolFailureCancelsBinanceAndClearsBothFeeds)
+{
+    std::ostringstream logs;
+    Application application(options(), test_logger(logs));
+    WithFeeds(
+        [&](ServerStream& binance, ServerStream& base) {
+            binance.write(asio::buffer(std::string(quote_message)));
+            ping_and_expect_pong(binance);
+            base.write(asio::buffer(block_message("0x64", 'a', '9')));
+            ping_and_expect_pong(base);
+            base.write(asio::buffer(std::string("not-json")));
+            expect_peer_closed(base.next_layer());
+            expect_peer_closed(binance.next_layer());
+        },
+        [&] { EXPECT_EQ(application.run(), EXIT_FAILURE); });
+    EXPECT_FALSE(application.latest_quote().has_value());
+    EXPECT_FALSE(application.latest_block().has_value());
+    EXPECT_NE(logs.str().find("[debug] [base] Block number=100"), std::string::npos);
+    EXPECT_NE(logs.str().find("[warning] [base]"), std::string::npos);
+    EXPECT_NE(logs.str().find("[error] [application] Application failed:"), std::string::npos);
+}
+
+TEST_F(ApplicationLoopback, BinanceProtocolFailureCancelsBaseAndClearsBothFeeds)
+{
+    std::ostringstream logs;
+    Application application(options(), test_logger(logs));
+    WithFeeds(
+        [&](ServerStream& binance, ServerStream& base) {
+            base.write(asio::buffer(block_message("0x64", 'a', '9')));
+            ping_and_expect_pong(base);
+            binance.write(asio::buffer(std::string("not-json")));
+            expect_peer_closed(binance.next_layer());
+            expect_peer_closed(base.next_layer());
+        },
+        [&] { EXPECT_EQ(application.run(), EXIT_FAILURE); });
+    EXPECT_FALSE(application.latest_block().has_value());
+    EXPECT_NE(logs.str().find("[debug] [base] Block number=100"), std::string::npos);
+    EXPECT_NE(logs.str().find("Invalid Binance JSON:"), std::string::npos);
+}
+
+TEST_F(ApplicationLoopback, StopCancelsPendingBaseSubscriptionAndBinanceRead)
+{
+    std::ostringstream logs;
+    Application application(options(), test_logger(logs));
+    WithServer(
+        [&] {
+            ServerStream binance(acceptor_.accept());
+            accept_feed(binance);
+            ping_and_expect_pong(binance);
+            ServerStream base(base_acceptor_.accept());
+            accept_base_feed(base, false);
+            application.stop();
+            expect_peer_closed(base.next_layer());
+            expect_peer_closed(binance.next_layer());
+        },
+        [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
+    EXPECT_FALSE(application.latest_block().has_value());
+    EXPECT_EQ(logs.str().find("[info] [base] connected"), std::string::npos);
+    EXPECT_EQ(logs.str().find("failed"), std::string::npos);
+}
+
+TEST_F(ApplicationLoopback, DeliversGapAndReorgHeadersWithDiscontinuityWarnings)
+{
+    std::ostringstream logs;
+    Application application(options(), test_logger(logs));
+    bool inspected = false;
+    WithFeeds(
+        [&](ServerStream& binance, ServerStream& base) {
+            base.write(asio::buffer(block_message("0x64", 'a', '9')));
+            base.write(asio::buffer(block_message("0x65", 'b', 'a')));
+            base.write(asio::buffer(block_message("0x65", 'b', 'a')));
+            base.write(asio::buffer(block_message("0x67", 'c', 'd')));
+            base.write(asio::buffer(block_message("0x66", 'e', 'b')));
+            ping_and_expect_pong(base);
+            asio::post(application.executor(), [&] {
+                if (const auto& block = application.latest_block(); block.has_value()) {
+                    EXPECT_EQ(block->number, 102u);
+                    EXPECT_EQ(block->hash, "0x" + std::string(64, 'e'));
+                    inspected = true;
+                } else {
+                    ADD_FAILURE() << "Reorg header was not retained";
+                }
+                application.stop();
+            });
+            expect_peer_closed(base.next_layer());
+            expect_peer_closed(binance.next_layer());
+        },
+        [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
+    EXPECT_TRUE(inspected);
+    const auto output = logs.str();
+    const auto first_warning = output.find("[warning] [base] Block discontinuity:");
+    ASSERT_NE(first_warning, std::string::npos);
+    const auto second_warning =
+        output.find("[warning] [base] Block discontinuity:", first_warning + 1);
+    ASSERT_NE(second_warning, std::string::npos);
+    EXPECT_EQ(output.find("[warning] [base] Block discontinuity:", second_warning + 1),
+              std::string::npos);
+}
+
+TEST_F(ApplicationLoopback, InvalidatesBlockBeforeResubscribing)
+{
+    std::ostringstream logs;
+    Application application(options(), test_logger(logs));
+    std::promise<void> block_inspected;
+    auto inspection = block_inspected.get_future();
+    bool invalidated = false;
+    WithServer(
+        [&] {
+            ServerStream binance(acceptor_.accept());
+            accept_feed(binance);
+            {
+                ServerStream base(base_acceptor_.accept());
+                accept_base_feed(base);
+                base.write(asio::buffer(block_message("0x64", 'a', '9')));
+                ping_and_expect_pong(base);
+                asio::post(application.executor(), [&] {
+                    EXPECT_TRUE(application.latest_block().has_value());
+                    block_inspected.set_value();
+                });
+                inspection.get();
+                base.close(websocket::close_code::normal);
+            }
+            ServerStream base(base_acceptor_.accept());
+            accept_base_feed(base, false);
+            asio::post(application.executor(), [&] {
+                invalidated = !application.latest_block().has_value();
+                application.stop();
+            });
+            expect_peer_closed(base.next_layer());
+            expect_peer_closed(binance.next_layer());
+        },
+        [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
+    EXPECT_TRUE(invalidated);
+    EXPECT_FALSE(application.latest_block().has_value());
     EXPECT_EQ(logs.str().find("failed"), std::string::npos);
 }
 

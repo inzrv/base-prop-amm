@@ -18,7 +18,8 @@ struct ApplicationOptions {
     network::WsEndpoint binance_endpoint;
     exchanges::binance::BinanceGatewayOptions binance_options;
     network::HttpEndpoint base_endpoint;
-    network::HttpClientOptions base_options;
+    network::WsEndpoint base_ws_endpoint;
+    chains::base::BaseGatewayOptions base_options;
     logging::Options logging;
 };
 
@@ -42,6 +43,7 @@ public:
 
     // Inspect only on the application executor or after run() returns.
     const std::optional<market_data::QuoteUpdate>& latest_quote() const noexcept;
+    const std::optional<evm::BlockHeader>& latest_block() const noexcept;
 
 private:
     enum class State { created, running, stopping, finished };
@@ -55,11 +57,15 @@ private:
     struct BaseComponents {
         std::shared_ptr<spdlog::logger> logger;
         chains::base::BaseGateway gateway;
+        std::optional<evm::BlockHeader> latest_block;
     };
 
     boost::asio::awaitable<void> run_binance_gateway();
+    boost::asio::awaitable<void> run_base_gateway();
     void on_market_event(market_data::MarketDataEvent event);
+    void on_base_event(chains::base::BaseEvent event);
     void process_quote(market_data::QuoteUpdate quote);
+    void process_block(evm::BlockHeader block);
     void request_stop();
     void on_complete(std::exception_ptr error);
     bool is_expected_cancellation(const std::exception_ptr& error) const;

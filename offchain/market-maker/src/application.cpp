@@ -27,16 +27,16 @@ std::shared_ptr<spdlog::logger> require_logger(std::shared_ptr<spdlog::logger> l
     return logger;
 }
 
-const char* state_name(GatewayState state)
+template <typename State> const char* state_name(State state)
 {
     switch (state) {
-    case GatewayState::connecting:
+    case State::connecting:
         return "connecting";
-    case GatewayState::connected:
+    case State::connected:
         return "connected";
-    case GatewayState::disconnected:
+    case State::disconnected:
         return "disconnected";
-    case GatewayState::stopped:
+    case State::stopped:
         return "stopped";
     }
     return "unknown";
@@ -56,8 +56,11 @@ Application::Application(ApplicationOptions options, std::shared_ptr<spdlog::log
       },
       base_{
           .logger = logger_->clone("base"),
-          .gateway =
-              chains::base::BaseGateway(std::move(options.base_endpoint), options.base_options),
+          .gateway = chains::base::BaseGateway(
+              std::move(options.base_endpoint), std::move(options.base_ws_endpoint),
+              [this](chains::base::BaseEvent event) { on_base_event(std::move(event)); },
+              options.base_options),
+          .latest_block = std::nullopt,
       }
 {
 }
@@ -72,6 +75,11 @@ const std::optional<QuoteUpdate>& Application::latest_quote() const noexcept
     return binance_.latest_quote;
 }
 
+const std::optional<evm::BlockHeader>& Application::latest_block() const noexcept
+{
+    return base_.latest_block;
+}
+
 void Application::stop()
 {
     asio::post(io_, [this] { request_stop(); });
@@ -84,6 +92,7 @@ void Application::request_stop()
     }
     state_ = State::stopping;
     binance_.latest_quote.reset();
+    base_.latest_block.reset();
     binance_.gateway.stop();
     base_.gateway.stop();
     signals_.cancel();
@@ -131,6 +140,8 @@ int Application::run()
         });
         asio::co_spawn(io_, run_binance_gateway(),
                        [this](std::exception_ptr error) { on_complete(error); });
+        asio::co_spawn(io_, run_base_gateway(),
+                       [this](std::exception_ptr error) { on_complete(error); });
     } catch (...) {
         failure_ = std::current_exception();
         request_stop();
@@ -150,6 +161,7 @@ int Application::run()
         }
     }
     binance_.latest_quote.reset();
+    base_.latest_block.reset();
     state_ = State::finished;
     const auto result = report_result();
     logger_->flush();
@@ -163,6 +175,14 @@ asio::awaitable<void> Application::run_binance_gateway()
         co_return;
     }
     co_await binance_.gateway.run();
+}
+
+asio::awaitable<void> Application::run_base_gateway()
+{
+    if (state_ != State::running) {
+        co_return;
+    }
+    co_await base_.gateway.run();
 }
 
 void Application::on_market_event(market_data::MarketDataEvent event)
@@ -188,10 +208,49 @@ void Application::process_quote(QuoteUpdate quote)
 {
     binance_.latest_quote = std::move(quote);
     const auto& current = binance_.latest_quote.value();
-    // Coordinate price calculation and asynchronous pool updates from this point.
     binance_.logger->debug("{} bid={} qty={} ask={} qty={} update={}", current.symbol,
                            current.bid_price, current.bid_quantity, current.ask_price,
                            current.ask_quantity, current.update_id);
+}
+
+void Application::on_base_event(chains::base::BaseEvent event)
+{
+    if (auto* block = std::get_if<evm::BlockHeader>(&event)) {
+        process_block(std::move(*block));
+        return;
+    }
+    const auto& connection = std::get<chains::base::ConnectionEvent>(event);
+    if (connection.state != chains::base::GatewayState::connected) {
+        base_.latest_block.reset();
+    }
+    const auto level = connection.state == chains::base::GatewayState::disconnected
+                           ? spdlog::level::warn
+                           : spdlog::level::info;
+    if (connection.message.empty()) {
+        base_.logger->log(level, "{}", state_name(connection.state));
+    } else {
+        base_.logger->log(level, "{}: {}", state_name(connection.state), connection.message);
+    }
+}
+
+void Application::process_block(evm::BlockHeader block)
+{
+    if (const auto& previous = base_.latest_block; previous.has_value()) {
+        const bool duplicate = block.number == previous->number && block.hash == previous->hash;
+        const bool extends_previous = block.number > previous->number &&
+                                      block.number - previous->number == 1 &&
+                                      block.parent_hash == previous->hash;
+        if (!duplicate && !extends_previous) {
+            base_.logger->warn("Block discontinuity: previous={} hash={} current={} parent={}; "
+                               "chain reconciliation is required",
+                               previous->number, previous->hash, block.number, block.parent_hash);
+        }
+    }
+    base_.latest_block = std::move(block);
+    const auto& current = base_.latest_block.value();
+    // Coordinate transaction reconciliation and quote publication from this point.
+    base_.logger->debug("Block number={} hash={} parent={}", current.number, current.hash,
+                        current.parent_hash);
 }
 
 int Application::report_result()

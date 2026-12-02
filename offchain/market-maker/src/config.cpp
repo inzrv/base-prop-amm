@@ -175,6 +175,30 @@ void validate_endpoint(const Endpoint& endpoint, const std::filesystem::path& pa
     }
 }
 
+template <typename Endpoint>
+Endpoint read_endpoint(const json::object& settings, const std::filesystem::path& path,
+                       std::string_view parent)
+{
+    return {
+        .host = text_field(settings, "host", path, parent),
+        .port = std::to_string(positive_integer(settings, "port", path, parent, 65535)),
+        .target = text_field(settings, "target", path, parent),
+        .tls = boolean_field(settings, "tls", path, parent),
+    };
+}
+
+network::WsClientOptions read_ws_options(const json::object& settings,
+                                         const std::filesystem::path& path, std::string_view parent)
+{
+    return {
+        .connect_timeout = duration_field(settings, "connect_timeout_ms", path, parent),
+        .idle_timeout = duration_field(settings, "idle_timeout_ms", path, parent),
+        .max_message_size = static_cast<std::size_t>(
+            positive_integer(settings, "max_message_size_bytes", path, parent,
+                             std::numeric_limits<std::size_t>::max())),
+    };
+}
+
 } // namespace
 
 ApplicationOptions load(const std::filesystem::path& path)
@@ -195,58 +219,64 @@ ApplicationOptions load(const std::filesystem::path& path)
                                     "idle_timeout_ms", "max_message_size_bytes"});
     const auto& reconnect = object(required(binance, "reconnect", path, "binance"), path,
                                    reconnect_path, {"initial_delay_ms", "max_delay_ms"});
-    const auto& base = object(required(root, "base", path, "$"), path, "base", {"http"});
+    const auto& base =
+        object(required(root, "base", path, "$"), path, "base", {"http", "websocket", "reconnect"});
     constexpr std::string_view http_path = "base.http";
     const auto& http = object(required(base, "http", path, "base"), path, http_path,
                               {"host", "port", "target", "tls", "connect_timeout_ms",
                                "request_timeout_ms", "max_response_body_size_bytes"});
+    constexpr std::string_view base_ws_path = "base.websocket";
+    const auto& base_websocket =
+        object(required(base, "websocket", path, "base"), path, base_ws_path,
+               {"host", "port", "target", "tls", "connect_timeout_ms", "idle_timeout_ms",
+                "max_message_size_bytes", "subscribe_timeout_ms"});
+    constexpr std::string_view base_reconnect_path = "base.reconnect";
+    const auto& base_reconnect = object(required(base, "reconnect", path, "base"), path,
+                                        base_reconnect_path, {"initial_delay_ms", "max_delay_ms"});
 
     ApplicationOptions options{
-        .binance_endpoint =
-            {
-                .host = text_field(websocket, "host", path, ws_path),
-                .port = std::to_string(positive_integer(websocket, "port", path, ws_path, 65535)),
-                .target = text_field(websocket, "target", path, ws_path),
-                .tls = boolean_field(websocket, "tls", path, ws_path),
-            },
+        .binance_endpoint = read_endpoint<network::WsEndpoint>(websocket, path, ws_path),
         .binance_options =
             {
-                .ws_options =
-                    {
-                        .connect_timeout =
-                            duration_field(websocket, "connect_timeout_ms", path, ws_path),
-                        .idle_timeout = duration_field(websocket, "idle_timeout_ms", path, ws_path),
-                        .max_message_size = static_cast<std::size_t>(
-                            positive_integer(websocket, "max_message_size_bytes", path, ws_path,
-                                             std::numeric_limits<std::size_t>::max())),
-                    },
+                .ws_options = read_ws_options(websocket, path, ws_path),
                 .reconnect_delay =
                     duration_field(reconnect, "initial_delay_ms", path, reconnect_path),
                 .max_reconnect_delay =
                     duration_field(reconnect, "max_delay_ms", path, reconnect_path),
             },
-        .base_endpoint =
-            {
-                .host = text_field(http, "host", path, http_path),
-                .port = std::to_string(positive_integer(http, "port", path, http_path, 65535)),
-                .target = text_field(http, "target", path, http_path),
-                .tls = boolean_field(http, "tls", path, http_path),
-            },
+        .base_endpoint = read_endpoint<network::HttpEndpoint>(http, path, http_path),
+        .base_ws_endpoint = read_endpoint<network::WsEndpoint>(base_websocket, path, base_ws_path),
         .base_options =
             {
-                .connect_timeout = duration_field(http, "connect_timeout_ms", path, http_path),
-                .request_timeout = duration_field(http, "request_timeout_ms", path, http_path),
-                .max_response_body_size = static_cast<std::size_t>(
-                    positive_integer(http, "max_response_body_size_bytes", path, http_path,
-                                     std::numeric_limits<std::size_t>::max())),
+                .http_options =
+                    {
+                        .connect_timeout =
+                            duration_field(http, "connect_timeout_ms", path, http_path),
+                        .request_timeout =
+                            duration_field(http, "request_timeout_ms", path, http_path),
+                        .max_response_body_size = static_cast<std::size_t>(
+                            positive_integer(http, "max_response_body_size_bytes", path, http_path,
+                                             std::numeric_limits<std::size_t>::max())),
+                    },
+                .ws_options = read_ws_options(base_websocket, path, base_ws_path),
+                .reconnect_delay =
+                    duration_field(base_reconnect, "initial_delay_ms", path, base_reconnect_path),
+                .max_reconnect_delay =
+                    duration_field(base_reconnect, "max_delay_ms", path, base_reconnect_path),
+                .subscribe_timeout =
+                    duration_field(base_websocket, "subscribe_timeout_ms", path, base_ws_path),
             },
         .logging = logging_options(required(root, "logging", path, "$"), path),
     };
     if (options.binance_options.max_reconnect_delay < options.binance_options.reconnect_delay) {
         fail(path, "binance.reconnect.max_delay_ms", "must be at least initial_delay_ms");
     }
+    if (options.base_options.max_reconnect_delay < options.base_options.reconnect_delay) {
+        fail(path, "base.reconnect.max_delay_ms", "must be at least initial_delay_ms");
+    }
     validate_endpoint(options.binance_endpoint, path, ws_path, "WebSocket");
     validate_endpoint(options.base_endpoint, path, http_path, "HTTP");
+    validate_endpoint(options.base_ws_endpoint, path, base_ws_path, "WebSocket");
     return options;
 }
 

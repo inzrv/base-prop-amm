@@ -23,6 +23,20 @@
       "connect_timeout_ms": 30000,
       "request_timeout_ms": 30000,
       "max_response_body_size_bytes": 1048576
+    },
+    "websocket": {
+      "host": "anvil",
+      "port": 8545,
+      "target": "/",
+      "tls": false,
+      "connect_timeout_ms": 30000,
+      "idle_timeout_ms": 60000,
+      "max_message_size_bytes": 1048576,
+      "subscribe_timeout_ms": 30000
+    },
+    "reconnect": {
+      "initial_delay_ms": 1000,
+      "max_delay_ms": 30000
     }
   },
   "logging": {

@@ -1,9 +1,20 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 
 namespace market_maker::evm {
+
+struct BlockHeader {
+    std::uint64_t number = 0;
+    // Canonical lowercase, 0x-prefixed 32-byte hashes.
+    std::string hash;
+    std::string parent_hash;
+    // The standard JSON-RPC timestamp is in seconds.
+    std::uint64_t timestamp = 0;
+    std::chrono::steady_clock::time_point received_at;
+};
 
 struct ContractCall {
     // Address and ABI-encoded calldata, both as 0x-prefixed hex strings.
