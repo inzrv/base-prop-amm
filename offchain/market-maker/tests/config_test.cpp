@@ -34,19 +34,32 @@ constexpr std::string_view valid_config = R"({
             "max_message_size_bytes": 131071
         },
         "reconnect": {"initial_delay_ms": 25, "max_delay_ms": 85}
+    },
+    "base": {
+        "http": {
+            "host": "127.0.0.2", "port": 18545, "target": "/custom-rpc",
+            "tls": true, "connect_timeout_ms": 2500, "request_timeout_ms": 4250,
+            "max_response_body_size_bytes": 262143
+        }
     }
 })";
 
-constexpr std::array object_paths{"", "/binance", "/binance/websocket", "/binance/reconnect"};
+constexpr std::array object_paths{"",      "/binance",  "/binance/websocket", "/binance/reconnect",
+                                  "/base", "/base/http"};
 constexpr std::array number_paths{"/binance/websocket/port",
                                   "/binance/websocket/connect_timeout_ms",
                                   "/binance/websocket/idle_timeout_ms",
                                   "/binance/websocket/max_message_size_bytes",
                                   "/binance/reconnect/initial_delay_ms",
-                                  "/binance/reconnect/max_delay_ms"};
+                                  "/binance/reconnect/max_delay_ms",
+                                  "/base/http/port",
+                                  "/base/http/connect_timeout_ms",
+                                  "/base/http/request_timeout_ms",
+                                  "/base/http/max_response_body_size_bytes"};
 constexpr std::array duration_paths{
     "/binance/websocket/connect_timeout_ms", "/binance/websocket/idle_timeout_ms",
-    "/binance/reconnect/initial_delay_ms", "/binance/reconnect/max_delay_ms"};
+    "/binance/reconnect/initial_delay_ms",   "/binance/reconnect/max_delay_ms",
+    "/base/http/connect_timeout_ms",         "/base/http/request_timeout_ms"};
 
 std::string field_name(std::string_view pointer)
 {
@@ -123,6 +136,13 @@ TEST_F(ConfigFile, LoadsEveryFieldWithoutReplacingCustomValuesWithDefaults)
     EXPECT_EQ(options.binance_options.ws_options.max_message_size, 131071u);
     EXPECT_EQ(options.binance_options.reconnect_delay, 25ms);
     EXPECT_EQ(options.binance_options.max_reconnect_delay, 85ms);
+    EXPECT_EQ(options.base_endpoint.host, "127.0.0.2");
+    EXPECT_EQ(options.base_endpoint.port, "18545");
+    EXPECT_EQ(options.base_endpoint.target, "/custom-rpc");
+    EXPECT_TRUE(options.base_endpoint.tls);
+    EXPECT_EQ(options.base_options.connect_timeout, 2500ms);
+    EXPECT_EQ(options.base_options.request_timeout, 4250ms);
+    EXPECT_EQ(options.base_options.max_response_body_size, 262143u);
 }
 
 TEST(Config, LoadsShippedConfiguration)
@@ -174,12 +194,27 @@ TEST_F(ConfigFile, RejectsUnknownFieldsAtEveryObjectLevel)
 
 TEST_F(ConfigFile, RequiresEveryDeclaredField)
 {
-    for (const std::string pointer :
-         {"/binance", "/binance/websocket", "/binance/reconnect", "/binance/websocket/host",
-          "/binance/websocket/port", "/binance/websocket/target", "/binance/websocket/tls",
-          "/binance/websocket/connect_timeout_ms", "/binance/websocket/idle_timeout_ms",
-          "/binance/websocket/max_message_size_bytes", "/binance/reconnect/initial_delay_ms",
-          "/binance/reconnect/max_delay_ms"}) {
+    for (const std::string pointer : {"/binance",
+                                      "/binance/websocket",
+                                      "/binance/reconnect",
+                                      "/binance/websocket/host",
+                                      "/binance/websocket/port",
+                                      "/binance/websocket/target",
+                                      "/binance/websocket/tls",
+                                      "/binance/websocket/connect_timeout_ms",
+                                      "/binance/websocket/idle_timeout_ms",
+                                      "/binance/websocket/max_message_size_bytes",
+                                      "/binance/reconnect/initial_delay_ms",
+                                      "/binance/reconnect/max_delay_ms",
+                                      "/base",
+                                      "/base/http",
+                                      "/base/http/host",
+                                      "/base/http/port",
+                                      "/base/http/target",
+                                      "/base/http/tls",
+                                      "/base/http/connect_timeout_ms",
+                                      "/base/http/request_timeout_ms",
+                                      "/base/http/max_response_body_size_bytes"}) {
         SCOPED_TRACE(pointer);
         auto document = json::parse(valid_config);
         const auto separator = pointer.rfind('/');
@@ -217,7 +252,8 @@ TEST_F(ConfigFile, RejectsNonIntegerNumbersInsteadOfCoercingThem)
 
 TEST_F(ConfigFile, RequiresStringsAndAnActualBoolean)
 {
-    for (const std::string pointer : {"/binance/websocket/host", "/binance/websocket/target"}) {
+    for (const std::string pointer : {"/binance/websocket/host", "/binance/websocket/target",
+                                      "/base/http/host", "/base/http/target"}) {
         for (const std::string value : {"true", "123", "null", "[]", "{}"}) {
             SCOPED_TRACE(testing::Message() << pointer << " = " << value);
             auto document = json::parse(valid_config);
@@ -225,11 +261,13 @@ TEST_F(ConfigFile, RequiresStringsAndAnActualBoolean)
             ExpectInvalid(document, pointer);
         }
     }
-    for (const std::string value : {R"("true")", "0", "1", "null", "[]", "{}"}) {
-        SCOPED_TRACE(value);
-        auto document = json::parse(valid_config);
-        document.at_pointer("/binance/websocket/tls") = json::parse(value);
-        ExpectInvalid(document, "/binance/websocket/tls");
+    for (const std::string pointer : {"/binance/websocket/tls", "/base/http/tls"}) {
+        for (const std::string value : {R"("true")", "0", "1", "null", "[]", "{}"}) {
+            SCOPED_TRACE(testing::Message() << pointer << " = " << value);
+            auto document = json::parse(valid_config);
+            document.at_pointer(pointer) = json::parse(value);
+            ExpectInvalid(document, pointer);
+        }
     }
 }
 
@@ -248,8 +286,12 @@ TEST_F(ConfigFile, RejectsNonpositiveNumbersAndIntegerOverflow)
 TEST_F(ConfigFile, EnforcesPortTimeoutAndReconnectBounds)
 {
     auto document = json::parse(valid_config);
-    document.at_pointer("/binance/websocket/port") = 65536;
-    ExpectInvalid(document, "/binance/websocket/port");
+    for (const std::string pointer : {"/binance/websocket/port", "/base/http/port"}) {
+        SCOPED_TRACE(pointer);
+        document = json::parse(valid_config);
+        document.at_pointer(pointer) = 65536;
+        ExpectInvalid(document, pointer);
+    }
     for (const std::string pointer : duration_paths) {
         SCOPED_TRACE(pointer);
         document = json::parse(valid_config);
@@ -275,12 +317,19 @@ TEST_F(ConfigFile, AcceptsInclusiveNumericBounds)
     EXPECT_EQ(minimum.binance_options.ws_options.max_message_size, 1u);
     EXPECT_EQ(minimum.binance_options.reconnect_delay, 1ms);
     EXPECT_EQ(minimum.binance_options.max_reconnect_delay, 1ms);
+    EXPECT_EQ(minimum.base_endpoint.port, "1");
+    EXPECT_EQ(minimum.base_options.connect_timeout, 1ms);
+    EXPECT_EQ(minimum.base_options.request_timeout, 1ms);
+    EXPECT_EQ(minimum.base_options.max_response_body_size, 1u);
 
     document.at_pointer("/binance/websocket/port") = 65535;
+    document.at_pointer("/base/http/port") = 65535;
     for (const auto* pointer : duration_paths) {
         document.at_pointer(pointer) = 86400000;
     }
     document.at_pointer("/binance/websocket/max_message_size_bytes") =
+        static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max());
+    document.at_pointer("/base/http/max_response_body_size_bytes") =
         static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max());
     Write(json::serialize(document));
     const auto maximum = config::load(path_);
@@ -291,23 +340,31 @@ TEST_F(ConfigFile, AcceptsInclusiveNumericBounds)
               std::numeric_limits<std::size_t>::max());
     EXPECT_EQ(maximum.binance_options.reconnect_delay, 24h);
     EXPECT_EQ(maximum.binance_options.max_reconnect_delay, 24h);
+    EXPECT_EQ(maximum.base_endpoint.port, "65535");
+    EXPECT_EQ(maximum.base_options.connect_timeout, 24h);
+    EXPECT_EQ(maximum.base_options.request_timeout, 24h);
+    EXPECT_EQ(maximum.base_options.max_response_body_size, std::numeric_limits<std::size_t>::max());
 }
 
 TEST_F(ConfigFile, RejectsMalformedHostsAndTargets)
 {
-    for (const std::string host :
-         {"", "wss://localhost", "local host", "[::1]", "localhost/path", "localhost\n"}) {
-        SCOPED_TRACE(host);
-        auto document = json::parse(valid_config);
-        document.at_pointer("/binance/websocket/host") = host;
-        ExpectInvalid(document, "/binance/websocket/host");
+    for (const std::string pointer : {"/binance/websocket/host", "/base/http/host"}) {
+        for (const std::string host :
+             {"", "wss://localhost", "local host", "[::1]", "localhost/path", "localhost\n"}) {
+            SCOPED_TRACE(testing::Message() << pointer << " = " << host);
+            auto document = json::parse(valid_config);
+            document.at_pointer(pointer) = host;
+            ExpectInvalid(document, pointer);
+        }
     }
-    for (const std::string target :
-         {"", "ws/stream", "/ws/stream#fragment", "/bad path", "/\r\n"}) {
-        SCOPED_TRACE(target);
-        auto document = json::parse(valid_config);
-        document.at_pointer("/binance/websocket/target") = target;
-        ExpectInvalid(document, "/binance/websocket/target");
+    for (const std::string pointer : {"/binance/websocket/target", "/base/http/target"}) {
+        for (const std::string target :
+             {"", "ws/stream", "/ws/stream#fragment", "/bad path", "/\r\n"}) {
+            SCOPED_TRACE(testing::Message() << pointer << " = " << target);
+            auto document = json::parse(valid_config);
+            document.at_pointer(pointer) = target;
+            ExpectInvalid(document, pointer);
+        }
     }
 }
 

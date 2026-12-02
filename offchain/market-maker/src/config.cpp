@@ -128,19 +128,20 @@ std::chrono::milliseconds duration_field(const json::object& object, const char*
     return std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(value));
 }
 
-void validate_endpoint(const network::WsEndpoint& endpoint, const std::filesystem::path& path)
+template <typename Endpoint>
+void validate_endpoint(const Endpoint& endpoint, const std::filesystem::path& path,
+                       std::string_view parent, std::string_view protocol)
 {
     // Validate host and target separately to attribute an error to its exact field.
     try {
-        network::detail::validate_endpoint(endpoint.host, endpoint.port, "/", "WebSocket");
+        network::detail::validate_endpoint(endpoint.host, endpoint.port, "/", protocol);
     } catch (const std::invalid_argument& error) {
-        fail(path, "binance.websocket.host", error.what());
+        fail(path, field_path(parent, "host"), error.what());
     }
     try {
-        network::detail::validate_endpoint(endpoint.host, endpoint.port, endpoint.target,
-                                           "WebSocket");
+        network::detail::validate_endpoint(endpoint.host, endpoint.port, endpoint.target, protocol);
     } catch (const std::invalid_argument& error) {
-        fail(path, "binance.websocket.target", error.what());
+        fail(path, field_path(parent, "target"), error.what());
     }
 }
 
@@ -154,7 +155,7 @@ ApplicationOptions load(const std::filesystem::path& path)
     if (error) {
         fail(path, "$", "invalid JSON: " + error.message());
     }
-    const auto& root = object(value, path, "$", {"binance"});
+    const auto& root = object(value, path, "$", {"binance", "base"});
     const auto& binance =
         object(required(root, "binance", path, "$"), path, "binance", {"websocket", "reconnect"});
     constexpr std::string_view ws_path = "binance.websocket";
@@ -164,6 +165,11 @@ ApplicationOptions load(const std::filesystem::path& path)
                                     "idle_timeout_ms", "max_message_size_bytes"});
     const auto& reconnect = object(required(binance, "reconnect", path, "binance"), path,
                                    reconnect_path, {"initial_delay_ms", "max_delay_ms"});
+    const auto& base = object(required(root, "base", path, "$"), path, "base", {"http"});
+    constexpr std::string_view http_path = "base.http";
+    const auto& http = object(required(base, "http", path, "base"), path, http_path,
+                              {"host", "port", "target", "tls", "connect_timeout_ms",
+                               "request_timeout_ms", "max_response_body_size_bytes"});
 
     ApplicationOptions options{
         .binance_endpoint =
@@ -189,11 +195,27 @@ ApplicationOptions load(const std::filesystem::path& path)
                 .max_reconnect_delay =
                     duration_field(reconnect, "max_delay_ms", path, reconnect_path),
             },
+        .base_endpoint =
+            {
+                .host = text_field(http, "host", path, http_path),
+                .port = std::to_string(positive_integer(http, "port", path, http_path, 65535)),
+                .target = text_field(http, "target", path, http_path),
+                .tls = boolean_field(http, "tls", path, http_path),
+            },
+        .base_options =
+            {
+                .connect_timeout = duration_field(http, "connect_timeout_ms", path, http_path),
+                .request_timeout = duration_field(http, "request_timeout_ms", path, http_path),
+                .max_response_body_size = static_cast<std::size_t>(
+                    positive_integer(http, "max_response_body_size_bytes", path, http_path,
+                                     std::numeric_limits<std::size_t>::max())),
+            },
     };
     if (options.binance_options.max_reconnect_delay < options.binance_options.reconnect_delay) {
         fail(path, "binance.reconnect.max_delay_ms", "must be at least initial_delay_ms");
     }
-    validate_endpoint(options.binance_endpoint, path);
+    validate_endpoint(options.binance_endpoint, path, ws_path, "WebSocket");
+    validate_endpoint(options.base_endpoint, path, http_path, "HTTP");
     return options;
 }
 

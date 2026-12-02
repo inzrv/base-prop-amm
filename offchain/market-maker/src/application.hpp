@@ -1,5 +1,6 @@
 #pragma once
 
+#include "chains/base/base_gateway.hpp"
 #include "exchanges/binance/binance_gateway.hpp"
 #include "market_data/events.hpp"
 
@@ -15,6 +16,8 @@ namespace market_maker {
 struct ApplicationOptions {
     network::WsEndpoint binance_endpoint;
     exchanges::binance::BinanceGatewayOptions binance_options;
+    network::HttpEndpoint base_endpoint;
+    network::HttpClientOptions base_options;
 };
 
 class Application {
@@ -42,7 +45,7 @@ public:
 private:
     enum class State { created, running, stopping, finished };
 
-    boost::asio::awaitable<void> run_gateway();
+    boost::asio::awaitable<void> run_binance_gateway();
     void on_market_event(market_data::MarketDataEvent event);
     void process_quote(market_data::QuoteUpdate quote);
     void request_stop();
@@ -55,7 +58,8 @@ private:
     boost::asio::signal_set signals_;
     std::ostream& output_;
     std::ostream& errors_;
-    exchanges::binance::BinanceGateway gateway_;
+    exchanges::binance::BinanceGateway binance_gateway_;
+    chains::base::BaseGateway base_gateway_;
     std::optional<market_data::QuoteUpdate> latest_quote_;
     State state_ = State::created;
     std::exception_ptr failure_;

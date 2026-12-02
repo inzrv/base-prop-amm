@@ -42,6 +42,7 @@ ApplicationOptions test_options(const std::string& port)
 {
     ApplicationOptions options;
     options.binance_endpoint = {"127.0.0.1", port, "/ws/ethusdt@bookTicker", false};
+    options.base_endpoint = {"127.0.0.1", port, "/", false};
     options.binance_options.ws_options.connect_timeout = 2s;
     options.binance_options.ws_options.idle_timeout = 2s;
     options.binance_options.reconnect_delay = 1ms;

@@ -23,14 +23,18 @@ add_library(market-maker-binance
     src/exchanges/binance/detail/messages.cpp)
 target_link_libraries(market-maker-binance PUBLIC market-maker-network PRIVATE market-maker-json)
 
+add_library(market-maker-base src/chains/base/base_gateway.cpp)
+target_link_libraries(market-maker-base PUBLIC market-maker-network)
+
 add_library(market-maker-application src/application.cpp src/config.cpp)
-target_link_libraries(market-maker-application PUBLIC market-maker-binance PRIVATE market-maker-json)
+target_link_libraries(market-maker-application PUBLIC market-maker-binance market-maker-base
+                                                PRIVATE market-maker-json)
 
 add_executable(market-maker src/main.cpp)
 target_link_libraries(market-maker PRIVATE market-maker-application)
 
 foreach(target market-maker market-maker-network market-maker-json market-maker-binance
-               market-maker-application)
+               market-maker-base market-maker-application)
     set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)

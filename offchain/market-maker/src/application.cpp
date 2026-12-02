@@ -38,10 +38,11 @@ const char* state_name(GatewayState state)
 
 Application::Application(ApplicationOptions options, std::ostream& output, std::ostream& errors)
     : signals_(io_, SIGINT, SIGTERM), output_(output), errors_(errors),
-      gateway_(
+      binance_gateway_(
           std::move(options.binance_endpoint),
           [this](market_data::MarketDataEvent event) { on_market_event(std::move(event)); },
-          options.binance_options)
+          options.binance_options),
+      base_gateway_(std::move(options.base_endpoint), options.base_options)
 {
 }
 
@@ -67,7 +68,8 @@ void Application::request_stop()
     }
     state_ = State::stopping;
     latest_quote_.reset();
-    gateway_.stop();
+    binance_gateway_.stop();
+    base_gateway_.stop();
     signals_.cancel();
 }
 
@@ -110,7 +112,7 @@ int Application::run()
                 request_stop();
             }
         });
-        asio::co_spawn(io_, run_gateway(),
+        asio::co_spawn(io_, run_binance_gateway(),
                        [this](std::exception_ptr error) { on_complete(error); });
     } catch (...) {
         failure_ = std::current_exception();
@@ -135,13 +137,13 @@ int Application::run()
     return report_result();
 }
 
-asio::awaitable<void> Application::run_gateway()
+asio::awaitable<void> Application::run_binance_gateway()
 {
     // A stop queued before run() must prevent starting any network operation.
     if (state_ != State::running) {
         co_return;
     }
-    co_await gateway_.run();
+    co_await binance_gateway_.run();
 }
 
 void Application::on_market_event(market_data::MarketDataEvent event)

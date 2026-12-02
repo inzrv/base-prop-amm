@@ -19,6 +19,9 @@ relative to the working directory. To use another file:
 ./build/market-maker/market-maker --config /path/to/config.json
 ```
 
+The config requires `binance` and `base.http` sections. The supplied Base endpoint
+points to Anvil at `http://anvil:8545`.
+
 The build script checks formatting, builds the project, and runs `clang-tidy`.
 Formatting violations fail the build; `clang-tidy` warnings are nonfatal.
 
