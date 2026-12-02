@@ -46,6 +46,17 @@ public:
 private:
     enum class State { created, running, stopping, finished };
 
+    struct BinanceComponents {
+        std::shared_ptr<spdlog::logger> logger;
+        exchanges::binance::BinanceGateway gateway;
+        std::optional<market_data::QuoteUpdate> latest_quote;
+    };
+
+    struct BaseComponents {
+        std::shared_ptr<spdlog::logger> logger;
+        chains::base::BaseGateway gateway;
+    };
+
     boost::asio::awaitable<void> run_binance_gateway();
     void on_market_event(market_data::MarketDataEvent event);
     void process_quote(market_data::QuoteUpdate quote);
@@ -58,10 +69,8 @@ private:
     boost::asio::io_context io_;
     boost::asio::signal_set signals_;
     std::shared_ptr<spdlog::logger> logger_;
-    std::shared_ptr<spdlog::logger> binance_logger_;
-    exchanges::binance::BinanceGateway binance_gateway_;
-    chains::base::BaseGateway base_gateway_;
-    std::optional<market_data::QuoteUpdate> latest_quote_;
+    BinanceComponents binance_;
+    BaseComponents base_;
     State state_ = State::created;
     std::exception_ptr failure_;
 };

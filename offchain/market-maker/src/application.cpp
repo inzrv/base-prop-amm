@@ -46,12 +46,19 @@ const char* state_name(GatewayState state)
 
 Application::Application(ApplicationOptions options, std::shared_ptr<spdlog::logger> logger)
     : signals_(io_, SIGINT, SIGTERM), logger_(require_logger(std::move(logger))),
-      binance_logger_(logger_->clone("binance")),
-      binance_gateway_(
-          std::move(options.binance_endpoint),
-          [this](market_data::MarketDataEvent event) { on_market_event(std::move(event)); },
-          options.binance_options),
-      base_gateway_(std::move(options.base_endpoint), options.base_options)
+      binance_{
+          .logger = logger_->clone("binance"),
+          .gateway = exchanges::binance::BinanceGateway(
+              std::move(options.binance_endpoint),
+              [this](market_data::MarketDataEvent event) { on_market_event(std::move(event)); },
+              options.binance_options),
+          .latest_quote = std::nullopt,
+      },
+      base_{
+          .logger = logger_->clone("base"),
+          .gateway =
+              chains::base::BaseGateway(std::move(options.base_endpoint), options.base_options),
+      }
 {
 }
 
@@ -62,7 +69,7 @@ asio::io_context::executor_type Application::executor() noexcept
 
 const std::optional<QuoteUpdate>& Application::latest_quote() const noexcept
 {
-    return latest_quote_;
+    return binance_.latest_quote;
 }
 
 void Application::stop()
@@ -76,9 +83,9 @@ void Application::request_stop()
         return;
     }
     state_ = State::stopping;
-    latest_quote_.reset();
-    binance_gateway_.stop();
-    base_gateway_.stop();
+    binance_.latest_quote.reset();
+    binance_.gateway.stop();
+    base_.gateway.stop();
     signals_.cancel();
 }
 
@@ -142,7 +149,7 @@ int Application::run()
             request_stop();
         }
     }
-    latest_quote_.reset();
+    binance_.latest_quote.reset();
     state_ = State::finished;
     const auto result = report_result();
     logger_->flush();
@@ -155,7 +162,7 @@ asio::awaitable<void> Application::run_binance_gateway()
     if (state_ != State::running) {
         co_return;
     }
-    co_await binance_gateway_.run();
+    co_await binance_.gateway.run();
 }
 
 void Application::on_market_event(market_data::MarketDataEvent event)
@@ -166,23 +173,23 @@ void Application::on_market_event(market_data::MarketDataEvent event)
     }
     const auto& connection = std::get<ConnectionEvent>(event);
     if (connection.state != GatewayState::connected) {
-        latest_quote_.reset();
+        binance_.latest_quote.reset();
     }
     const auto level =
         connection.state == GatewayState::disconnected ? spdlog::level::warn : spdlog::level::info;
     if (connection.message.empty()) {
-        binance_logger_->log(level, "{}", state_name(connection.state));
+        binance_.logger->log(level, "{}", state_name(connection.state));
     } else {
-        binance_logger_->log(level, "{}: {}", state_name(connection.state), connection.message);
+        binance_.logger->log(level, "{}: {}", state_name(connection.state), connection.message);
     }
 }
 
 void Application::process_quote(QuoteUpdate quote)
 {
-    latest_quote_ = std::move(quote);
-    const auto& current = latest_quote_.value();
+    binance_.latest_quote = std::move(quote);
+    const auto& current = binance_.latest_quote.value();
     // Coordinate price calculation and asynchronous pool updates from this point.
-    binance_logger_->debug("{} bid={} qty={} ask={} qty={} update={}", current.symbol,
+    binance_.logger->debug("{} bid={} qty={} ask={} qty={} update={}", current.symbol,
                            current.bid_price, current.bid_quantity, current.ask_price,
                            current.ask_quantity, current.update_id);
 }
