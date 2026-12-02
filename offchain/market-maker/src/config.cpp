@@ -128,6 +128,36 @@ std::chrono::milliseconds duration_field(const json::object& object, const char*
     return std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(value));
 }
 
+logging::Options logging_options(const json::value& value, const std::filesystem::path& path)
+{
+    constexpr std::string_view parent = "logging";
+    const auto& settings = object(value, path, parent,
+                                  {"level", "console", "file", "max_file_size_bytes", "max_files"});
+    logging::Options options;
+    const auto level = text_field(settings, "level", path, parent);
+    try {
+        options.level = logging::parse_level(level);
+    } catch (const std::invalid_argument& error) {
+        fail(path, "logging.level", error.what());
+    }
+    options.console = boolean_field(settings, "console", path, parent);
+    if (!required(settings, "file", path, parent).is_null()) {
+        const auto file = text_field(settings, "file", path, parent);
+        if (file.empty() || file.find('\0') != std::string::npos) {
+            fail(path, "logging.file", "must be a nonempty path without null characters, or null");
+        }
+        options.file = file;
+    }
+    options.max_file_size_bytes = static_cast<std::size_t>(positive_integer(
+        settings, "max_file_size_bytes", path, parent, std::numeric_limits<std::size_t>::max()));
+    options.max_files =
+        static_cast<std::size_t>(positive_integer(settings, "max_files", path, parent, 200000));
+    if (!options.console && !options.file) {
+        fail(path, "logging.console", "must be true when logging.file is null");
+    }
+    return options;
+}
+
 template <typename Endpoint>
 void validate_endpoint(const Endpoint& endpoint, const std::filesystem::path& path,
                        std::string_view parent, std::string_view protocol)
@@ -155,7 +185,7 @@ ApplicationOptions load(const std::filesystem::path& path)
     if (error) {
         fail(path, "$", "invalid JSON: " + error.message());
     }
-    const auto& root = object(value, path, "$", {"binance", "base"});
+    const auto& root = object(value, path, "$", {"binance", "base", "logging"});
     const auto& binance =
         object(required(root, "binance", path, "$"), path, "binance", {"websocket", "reconnect"});
     constexpr std::string_view ws_path = "binance.websocket";
@@ -210,6 +240,7 @@ ApplicationOptions load(const std::filesystem::path& path)
                     positive_integer(http, "max_response_body_size_bytes", path, http_path,
                                      std::numeric_limits<std::size_t>::max())),
             },
+        .logging = logging_options(required(root, "logging", path, "$"), path),
     };
     if (options.binance_options.max_reconnect_delay < options.binance_options.reconnect_delay) {
         fail(path, "binance.reconnect.max_delay_ms", "must be at least initial_delay_ms");

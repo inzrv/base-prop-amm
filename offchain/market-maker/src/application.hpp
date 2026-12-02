@@ -2,13 +2,14 @@
 
 #include "chains/base/base_gateway.hpp"
 #include "exchanges/binance/binance_gateway.hpp"
+#include "logging/logging.hpp"
 #include "market_data/events.hpp"
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/signal_set.hpp>
 
 #include <exception>
-#include <iostream>
+#include <memory>
 #include <optional>
 
 namespace market_maker {
@@ -18,12 +19,12 @@ struct ApplicationOptions {
     exchanges::binance::BinanceGatewayOptions binance_options;
     network::HttpEndpoint base_endpoint;
     network::HttpClientOptions base_options;
+    logging::Options logging;
 };
 
 class Application {
 public:
-    explicit Application(ApplicationOptions options, std::ostream& output = std::cout,
-                         std::ostream& errors = std::cerr);
+    Application(ApplicationOptions options, std::shared_ptr<spdlog::logger> logger);
 
     Application(const Application&) = delete;
     Application& operator=(const Application&) = delete;
@@ -31,7 +32,7 @@ public:
     Application& operator=(Application&&) = delete;
 
     // Run once on the calling thread, draining cancelled operations before return.
-    // Keep the application and its output streams alive until run() returns.
+    // Keep the application alive until run() returns.
     int run();
 
     // May be called from another thread or before run(); cancellation is posted
@@ -56,8 +57,8 @@ private:
     // The context outlives every component and outstanding handler it owns.
     boost::asio::io_context io_;
     boost::asio::signal_set signals_;
-    std::ostream& output_;
-    std::ostream& errors_;
+    std::shared_ptr<spdlog::logger> logger_;
+    std::shared_ptr<spdlog::logger> binance_logger_;
     exchanges::binance::BinanceGateway binance_gateway_;
     chains::base::BaseGateway base_gateway_;
     std::optional<market_data::QuoteUpdate> latest_quote_;

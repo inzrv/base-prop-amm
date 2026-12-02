@@ -4,6 +4,12 @@ project(base_prop_amm_market_maker LANGUAGES CXX)
 find_package(Boost 1.81 REQUIRED CONFIG)
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
+find_package(spdlog 1.10 REQUIRED CONFIG)
+
+add_library(market-maker-logging src/logging/logging.cpp)
+target_include_directories(market-maker-logging PUBLIC src)
+target_compile_features(market-maker-logging PUBLIC cxx_std_20)
+target_link_libraries(market-maker-logging PUBLIC spdlog::spdlog)
 
 add_library(market-maker-json src/json.cpp)
 target_link_libraries(market-maker-json PUBLIC Boost::headers)
@@ -28,13 +34,14 @@ target_link_libraries(market-maker-base PUBLIC market-maker-network)
 
 add_library(market-maker-application src/application.cpp src/config.cpp)
 target_link_libraries(market-maker-application PUBLIC market-maker-binance market-maker-base
+                                                    market-maker-logging
                                                 PRIVATE market-maker-json)
 
 add_executable(market-maker src/main.cpp)
 target_link_libraries(market-maker PRIVATE market-maker-application)
 
 foreach(target market-maker market-maker-network market-maker-json market-maker-binance
-               market-maker-base market-maker-application)
+               market-maker-base market-maker-logging market-maker-application)
     set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
@@ -63,9 +70,12 @@ if(BUILD_TESTING)
     target_link_libraries(config-test PRIVATE market-maker-application)
     target_compile_definitions(config-test PRIVATE
         MARKET_MAKER_TEST_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/config.json")
+    add_executable(logging-test tests/logging_test.cpp)
+    target_link_libraries(logging-test PRIVATE market-maker-logging)
     include(GoogleTest)
     foreach(target ws-client-test http-client-test tls-client-test connection-helpers-test
-                   binance-messages-test binance-gateway-test application-test config-test)
+                   binance-messages-test binance-gateway-test application-test config-test
+                   logging-test)
         target_link_libraries(${target} PRIVATE GTest::gtest_main)
         set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

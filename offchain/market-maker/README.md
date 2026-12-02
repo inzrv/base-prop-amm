@@ -1,7 +1,7 @@
 # Market maker
 
 C++20 service for off-chain pricing and on-chain quote updates.
-Currently prints Binance Spot best bid/ask quotes.
+Receives Binance Spot best bid/ask quotes; quote details are logged at `debug` level.
 
 ## Build and run
 
@@ -19,7 +19,7 @@ relative to the working directory. To use another file:
 ./build/market-maker/market-maker --config /path/to/config.json
 ```
 
-The config requires `binance` and `base.http` sections. The supplied Base endpoint
+The config requires `binance`, `base.http`, and `logging` sections. The supplied Base endpoint
 points to Anvil at `http://anvil:8545`.
 
 The build script checks formatting, builds the project, and runs `clang-tidy`.

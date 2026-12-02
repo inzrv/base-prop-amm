@@ -19,6 +19,14 @@ using market_data::ConnectionEvent;
 using market_data::GatewayState;
 using market_data::QuoteUpdate;
 
+std::shared_ptr<spdlog::logger> require_logger(std::shared_ptr<spdlog::logger> logger)
+{
+    if (!logger) {
+        throw std::invalid_argument("Application logger must be set");
+    }
+    return logger;
+}
+
 const char* state_name(GatewayState state)
 {
     switch (state) {
@@ -36,8 +44,9 @@ const char* state_name(GatewayState state)
 
 } // namespace
 
-Application::Application(ApplicationOptions options, std::ostream& output, std::ostream& errors)
-    : signals_(io_, SIGINT, SIGTERM), output_(output), errors_(errors),
+Application::Application(ApplicationOptions options, std::shared_ptr<spdlog::logger> logger)
+    : signals_(io_, SIGINT, SIGTERM), logger_(require_logger(std::move(logger))),
+      binance_logger_(logger_->clone("binance")),
       binance_gateway_(
           std::move(options.binance_endpoint),
           [this](market_data::MarketDataEvent event) { on_market_event(std::move(event)); },
@@ -102,6 +111,7 @@ int Application::run()
     }
     state_ = State::running;
     try {
+        logger_->info("Application started");
         signals_.async_wait([this](boost::system::error_code error, int) {
             if (error == asio::error::operation_aborted) {
                 return;
@@ -134,7 +144,9 @@ int Application::run()
     }
     latest_quote_.reset();
     state_ = State::finished;
-    return report_result();
+    const auto result = report_result();
+    logger_->flush();
+    return result;
 }
 
 asio::awaitable<void> Application::run_binance_gateway()
@@ -156,11 +168,13 @@ void Application::on_market_event(market_data::MarketDataEvent event)
     if (connection.state != GatewayState::connected) {
         latest_quote_.reset();
     }
-    errors_ << "Binance " << state_name(connection.state);
-    if (!connection.message.empty()) {
-        errors_ << ": " << connection.message;
+    const auto level =
+        connection.state == GatewayState::disconnected ? spdlog::level::warn : spdlog::level::info;
+    if (connection.message.empty()) {
+        binance_logger_->log(level, "{}", state_name(connection.state));
+    } else {
+        binance_logger_->log(level, "{}: {}", state_name(connection.state), connection.message);
     }
-    errors_ << '\n';
 }
 
 void Application::process_quote(QuoteUpdate quote)
@@ -168,23 +182,23 @@ void Application::process_quote(QuoteUpdate quote)
     latest_quote_ = std::move(quote);
     const auto& current = latest_quote_.value();
     // Coordinate price calculation and asynchronous pool updates from this point.
-    output_ << current.symbol << " bid=" << current.bid_price << " qty=" << current.bid_quantity
-            << " ask=" << current.ask_price << " qty=" << current.ask_quantity
-            << " update=" << current.update_id << '\n'
-            << std::flush;
+    binance_logger_->debug("{} bid={} qty={} ask={} qty={} update={}", current.symbol,
+                           current.bid_price, current.bid_quantity, current.ask_price,
+                           current.ask_quantity, current.update_id);
 }
 
 int Application::report_result()
 {
     if (!failure_) {
+        logger_->info("Application stopped");
         return EXIT_SUCCESS;
     }
     try {
         std::rethrow_exception(failure_);
     } catch (const std::exception& exception) {
-        errors_ << "Binance gateway failed: " << exception.what() << '\n';
+        logger_->error("Application failed: {}", exception.what());
     } catch (...) {
-        errors_ << "Binance gateway failed with an unknown exception\n";
+        logger_->error("Application failed with an unknown exception");
     }
     return EXIT_FAILURE;
 }

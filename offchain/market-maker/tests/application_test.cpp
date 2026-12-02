@@ -2,6 +2,9 @@
 
 #include <gtest/gtest.h>
 
+#include <spdlog/logger.h>
+#include <spdlog/sinks/ostream_sink.h>
+
 #include <boost/asio/post.hpp>
 #include <boost/asio/read.hpp>
 #include <boost/beast/core.hpp>
@@ -16,6 +19,7 @@
 #include <exception>
 #include <functional>
 #include <future>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -37,6 +41,16 @@ using ServerStream = websocket::stream<tcp::socket>;
 
 constexpr char quote_message[] =
     R"({"u":100,"s":"ETHUSDT","b":"3456.123456789012345678","B":"2.50000000","a":"3456.20000000","A":"3.00000000"})";
+
+std::shared_ptr<spdlog::logger> test_logger(std::ostream& output,
+                                            spdlog::level::level_enum level = spdlog::level::debug)
+{
+    auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(output);
+    auto logger = std::make_shared<spdlog::logger>("application", sink);
+    logger->set_pattern("[%l] [%n] %v");
+    logger->set_level(level);
+    return logger;
+}
 
 ApplicationOptions test_options(const std::string& port)
 {
@@ -96,14 +110,13 @@ void ping_and_expect_pong(ServerStream& stream)
 
 TEST(ApplicationLifecycle, StopBeforeRunPreventsStartupAndRunIsOneShot)
 {
-    std::ostringstream output;
-    std::ostringstream errors;
-    Application application(test_options("1"), output, errors);
+    std::ostringstream logs;
+    Application application(test_options("1"), test_logger(logs));
     application.stop();
     EXPECT_EQ(application.run(), EXIT_SUCCESS);
     EXPECT_FALSE(application.latest_quote().has_value());
-    EXPECT_TRUE(output.str().empty());
-    EXPECT_TRUE(errors.str().empty());
+    EXPECT_EQ(logs.str().find("[binance]"), std::string::npos);
+    EXPECT_EQ(logs.str().find("[error]"), std::string::npos);
     EXPECT_THROW(application.run(), std::logic_error);
 }
 
@@ -175,9 +188,8 @@ protected:
 
 TEST_F(ApplicationLoopback, StoresQuoteOnRunThreadAndClearsItOnStop)
 {
-    std::ostringstream output;
-    std::ostringstream errors;
-    Application application(options(), output, errors);
+    std::ostringstream logs;
+    Application application(options(), test_logger(logs));
     const auto run_thread = std::this_thread::get_id();
     bool inspected = false;
     WithPeer(
@@ -204,15 +216,16 @@ TEST_F(ApplicationLoopback, StoresQuoteOnRunThreadAndClearsItOnStop)
         [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
     EXPECT_TRUE(inspected);
     EXPECT_FALSE(application.latest_quote().has_value());
-    EXPECT_NE(output.str().find("ETHUSDT bid=3456.123456789012345678"), std::string::npos);
-    EXPECT_EQ(errors.str().find("failed"), std::string::npos);
+    EXPECT_NE(logs.str().find("[debug] [binance] ETHUSDT bid=3456.123456789012345678"),
+              std::string::npos);
+    EXPECT_NE(logs.str().find("[info] [binance]"), std::string::npos);
+    EXPECT_EQ(logs.str().find("failed"), std::string::npos);
 }
 
 TEST_F(ApplicationLoopback, InvalidatesQuoteBeforeReconnecting)
 {
-    std::ostringstream output;
-    std::ostringstream errors;
-    Application application(options(), output, errors);
+    std::ostringstream logs;
+    Application application(options(), test_logger(logs));
     std::promise<void> inspected_first_quote;
     auto inspection = inspected_first_quote.get_future();
     bool invalidated = false;
@@ -241,35 +254,44 @@ TEST_F(ApplicationLoopback, InvalidatesQuoteBeforeReconnecting)
         [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
     EXPECT_TRUE(invalidated);
     EXPECT_FALSE(application.latest_quote().has_value());
-    EXPECT_EQ(errors.str().find("failed"), std::string::npos);
+    EXPECT_EQ(logs.str().find("failed"), std::string::npos);
 }
 
 TEST_F(ApplicationLoopback, FatalGatewayErrorClearsQuoteAndReturnsFailure)
 {
-    std::ostringstream output;
-    std::ostringstream errors;
-    Application application(options(), output, errors);
+    std::ostringstream logs;
+    Application application(options(), test_logger(logs, spdlog::level::info));
+    std::promise<void> quote_inspected;
+    auto inspection = quote_inspected.get_future();
+    bool retained = false;
     WithPeer(
-        [](tcp::socket socket) {
+        [&](tcp::socket socket) {
             ServerStream stream(std::move(socket));
             accept_feed(stream);
             stream.write(asio::buffer(std::string(quote_message)));
             ping_and_expect_pong(stream);
+            asio::post(application.executor(), [&] {
+                retained = application.latest_quote().has_value();
+                quote_inspected.set_value();
+            });
+            inspection.get();
             stream.write(asio::buffer(std::string("not-json")));
             expect_peer_closed(stream.next_layer());
         },
         [&] { EXPECT_EQ(application.run(), EXIT_FAILURE); });
+    EXPECT_TRUE(retained);
     EXPECT_FALSE(application.latest_quote().has_value());
-    EXPECT_NE(output.str().find("ETHUSDT bid="), std::string::npos);
-    EXPECT_NE(errors.str().find("Binance gateway failed:"), std::string::npos);
-    EXPECT_NE(errors.str().find("Invalid Binance JSON:"), std::string::npos);
+    EXPECT_EQ(logs.str().find("ETHUSDT bid="), std::string::npos);
+    EXPECT_EQ(logs.str().find("[debug]"), std::string::npos);
+    EXPECT_NE(logs.str().find("[warning] [binance]"), std::string::npos);
+    EXPECT_NE(logs.str().find("[error] [application] Application failed:"), std::string::npos);
+    EXPECT_NE(logs.str().find("Invalid Binance JSON:"), std::string::npos);
 }
 
 TEST_F(ApplicationLoopback, StopCancelsPendingWebSocketHandshake)
 {
-    std::ostringstream output;
-    std::ostringstream errors;
-    Application application(options(), output, errors);
+    std::ostringstream logs;
+    Application application(options(), test_logger(logs));
     WithPeer(
         [&](tcp::socket socket) {
             EXPECT_TRUE(websocket::is_upgrade(read_request(socket)));
@@ -279,15 +301,14 @@ TEST_F(ApplicationLoopback, StopCancelsPendingWebSocketHandshake)
         },
         [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
     EXPECT_FALSE(application.latest_quote().has_value());
-    EXPECT_TRUE(output.str().empty());
-    EXPECT_EQ(errors.str().find("failed"), std::string::npos);
+    EXPECT_EQ(logs.str().find("ETHUSDT bid="), std::string::npos);
+    EXPECT_EQ(logs.str().find("failed"), std::string::npos);
 }
 
 TEST_F(ApplicationLoopback, HandlerFailureCancelsPendingReadAndReturnsFailure)
 {
-    std::ostringstream output;
-    std::ostringstream errors;
-    Application application(options(), output, errors);
+    std::ostringstream logs;
+    Application application(options(), test_logger(logs));
     WithPeer(
         [&](tcp::socket socket) {
             ServerStream stream(std::move(socket));
@@ -300,15 +321,14 @@ TEST_F(ApplicationLoopback, HandlerFailureCancelsPendingReadAndReturnsFailure)
         },
         [&] { EXPECT_EQ(application.run(), EXIT_FAILURE); });
     EXPECT_FALSE(application.latest_quote().has_value());
-    EXPECT_NE(output.str().find("ETHUSDT bid="), std::string::npos);
-    EXPECT_NE(errors.str().find("Price processing failed"), std::string::npos);
+    EXPECT_NE(logs.str().find("ETHUSDT bid="), std::string::npos);
+    EXPECT_NE(logs.str().find("Price processing failed"), std::string::npos);
 }
 
 TEST_F(ApplicationLoopback, SigintCancelsPendingWebSocketRead)
 {
-    std::ostringstream output;
-    std::ostringstream errors;
-    Application application(options(), output, errors);
+    std::ostringstream logs;
+    Application application(options(), test_logger(logs));
     WithPeer(
         [](tcp::socket socket) {
             ServerStream stream(std::move(socket));
@@ -320,8 +340,8 @@ TEST_F(ApplicationLoopback, SigintCancelsPendingWebSocketRead)
         },
         [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
     EXPECT_FALSE(application.latest_quote().has_value());
-    EXPECT_NE(output.str().find("ETHUSDT bid="), std::string::npos);
-    EXPECT_EQ(errors.str().find("failed"), std::string::npos);
+    EXPECT_NE(logs.str().find("ETHUSDT bid="), std::string::npos);
+    EXPECT_EQ(logs.str().find("failed"), std::string::npos);
 }
 
 } // namespace

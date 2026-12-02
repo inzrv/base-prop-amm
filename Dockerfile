@@ -18,6 +18,7 @@ RUN apt-get update \
         less \
         libboost-dev \
         libgtest-dev \
+        libspdlog-dev \
         libssl-dev \
         libstdc++6 \
         ninja-build \

@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -41,11 +42,15 @@ constexpr std::string_view valid_config = R"({
             "tls": true, "connect_timeout_ms": 2500, "request_timeout_ms": 4250,
             "max_response_body_size_bytes": 262143
         }
+    },
+    "logging": {
+        "level": "debug", "console": false, "file": "logs/custom.log",
+        "max_file_size_bytes": 4097, "max_files": 7
     }
 })";
 
-constexpr std::array object_paths{"",      "/binance",  "/binance/websocket", "/binance/reconnect",
-                                  "/base", "/base/http"};
+constexpr std::array object_paths{
+    "", "/binance", "/binance/websocket", "/binance/reconnect", "/base", "/base/http", "/logging"};
 constexpr std::array number_paths{"/binance/websocket/port",
                                   "/binance/websocket/connect_timeout_ms",
                                   "/binance/websocket/idle_timeout_ms",
@@ -55,7 +60,9 @@ constexpr std::array number_paths{"/binance/websocket/port",
                                   "/base/http/port",
                                   "/base/http/connect_timeout_ms",
                                   "/base/http/request_timeout_ms",
-                                  "/base/http/max_response_body_size_bytes"};
+                                  "/base/http/max_response_body_size_bytes",
+                                  "/logging/max_file_size_bytes",
+                                  "/logging/max_files"};
 constexpr std::array duration_paths{
     "/binance/websocket/connect_timeout_ms", "/binance/websocket/idle_timeout_ms",
     "/binance/reconnect/initial_delay_ms",   "/binance/reconnect/max_delay_ms",
@@ -143,6 +150,11 @@ TEST_F(ConfigFile, LoadsEveryFieldWithoutReplacingCustomValuesWithDefaults)
     EXPECT_EQ(options.base_options.connect_timeout, 2500ms);
     EXPECT_EQ(options.base_options.request_timeout, 4250ms);
     EXPECT_EQ(options.base_options.max_response_body_size, 262143u);
+    EXPECT_EQ(options.logging.level, spdlog::level::debug);
+    EXPECT_FALSE(options.logging.console);
+    EXPECT_EQ(options.logging.file, std::optional<fs::path>{"logs/custom.log"});
+    EXPECT_EQ(options.logging.max_file_size_bytes, 4097u);
+    EXPECT_EQ(options.logging.max_files, 7u);
 }
 
 TEST(Config, LoadsShippedConfiguration)
@@ -214,7 +226,13 @@ TEST_F(ConfigFile, RequiresEveryDeclaredField)
                                       "/base/http/tls",
                                       "/base/http/connect_timeout_ms",
                                       "/base/http/request_timeout_ms",
-                                      "/base/http/max_response_body_size_bytes"}) {
+                                      "/base/http/max_response_body_size_bytes",
+                                      "/logging",
+                                      "/logging/level",
+                                      "/logging/console",
+                                      "/logging/file",
+                                      "/logging/max_file_size_bytes",
+                                      "/logging/max_files"}) {
         SCOPED_TRACE(pointer);
         auto document = json::parse(valid_config);
         const auto separator = pointer.rfind('/');
@@ -253,7 +271,7 @@ TEST_F(ConfigFile, RejectsNonIntegerNumbersInsteadOfCoercingThem)
 TEST_F(ConfigFile, RequiresStringsAndAnActualBoolean)
 {
     for (const std::string pointer : {"/binance/websocket/host", "/binance/websocket/target",
-                                      "/base/http/host", "/base/http/target"}) {
+                                      "/base/http/host", "/base/http/target", "/logging/level"}) {
         for (const std::string value : {"true", "123", "null", "[]", "{}"}) {
             SCOPED_TRACE(testing::Message() << pointer << " = " << value);
             auto document = json::parse(valid_config);
@@ -261,7 +279,8 @@ TEST_F(ConfigFile, RequiresStringsAndAnActualBoolean)
             ExpectInvalid(document, pointer);
         }
     }
-    for (const std::string pointer : {"/binance/websocket/tls", "/base/http/tls"}) {
+    for (const std::string pointer :
+         {"/binance/websocket/tls", "/base/http/tls", "/logging/console"}) {
         for (const std::string value : {R"("true")", "0", "1", "null", "[]", "{}"}) {
             SCOPED_TRACE(testing::Message() << pointer << " = " << value);
             auto document = json::parse(valid_config);
@@ -321,6 +340,8 @@ TEST_F(ConfigFile, AcceptsInclusiveNumericBounds)
     EXPECT_EQ(minimum.base_options.connect_timeout, 1ms);
     EXPECT_EQ(minimum.base_options.request_timeout, 1ms);
     EXPECT_EQ(minimum.base_options.max_response_body_size, 1u);
+    EXPECT_EQ(minimum.logging.max_file_size_bytes, 1u);
+    EXPECT_EQ(minimum.logging.max_files, 1u);
 
     document.at_pointer("/binance/websocket/port") = 65535;
     document.at_pointer("/base/http/port") = 65535;
@@ -331,6 +352,9 @@ TEST_F(ConfigFile, AcceptsInclusiveNumericBounds)
         static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max());
     document.at_pointer("/base/http/max_response_body_size_bytes") =
         static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max());
+    document.at_pointer("/logging/max_file_size_bytes") =
+        static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max());
+    document.at_pointer("/logging/max_files") = 200000;
     Write(json::serialize(document));
     const auto maximum = config::load(path_);
     EXPECT_EQ(maximum.binance_endpoint.port, "65535");
@@ -344,6 +368,43 @@ TEST_F(ConfigFile, AcceptsInclusiveNumericBounds)
     EXPECT_EQ(maximum.base_options.connect_timeout, 24h);
     EXPECT_EQ(maximum.base_options.request_timeout, 24h);
     EXPECT_EQ(maximum.base_options.max_response_body_size, std::numeric_limits<std::size_t>::max());
+    EXPECT_EQ(maximum.logging.max_file_size_bytes, std::numeric_limits<std::size_t>::max());
+    EXPECT_EQ(maximum.logging.max_files, 200000u);
+}
+
+TEST_F(ConfigFile, AcceptsConsoleOnlyLogging)
+{
+    auto document = json::parse(valid_config);
+    document.at_pointer("/logging/console") = true;
+    document.at_pointer("/logging/file") = nullptr;
+    document.at_pointer("/logging/level") = "off";
+    Write(json::serialize(document));
+    const auto options = config::load(path_);
+    EXPECT_TRUE(options.logging.console);
+    EXPECT_FALSE(options.logging.file.has_value());
+    EXPECT_EQ(options.logging.level, spdlog::level::off);
+}
+
+TEST_F(ConfigFile, RejectsInvalidLoggingSettings)
+{
+    for (const std::string level : {"", "verbose", "INFO", "warning", "err"}) {
+        SCOPED_TRACE(level);
+        auto document = json::parse(valid_config);
+        document.at_pointer("/logging/level") = level;
+        ExpectInvalid(document, "/logging/level");
+    }
+    for (const std::string file : {"true", "123", "[]", "{}", R"("")", R"("logs/a\u0000b.log")"}) {
+        SCOPED_TRACE(file);
+        auto document = json::parse(valid_config);
+        document.at_pointer("/logging/file") = json::parse(file);
+        ExpectInvalid(document, "/logging/file");
+    }
+    auto document = json::parse(valid_config);
+    document.at_pointer("/logging/file") = nullptr;
+    ExpectInvalid(document, "/logging/console");
+    document = json::parse(valid_config);
+    document.at_pointer("/logging/max_files") = 200001;
+    ExpectInvalid(document, "/logging/max_files");
 }
 
 TEST_F(ConfigFile, RejectsMalformedHostsAndTargets)
