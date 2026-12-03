@@ -3,6 +3,8 @@
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/error.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/redirect_error.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/system/system_error.hpp>
 
 #include <csignal>
@@ -61,6 +63,11 @@ Application::Application(ApplicationOptions options, std::shared_ptr<spdlog::log
               [this](chains::base::BaseEvent event) { on_base_event(std::move(event)); },
               options.base_options),
           .latest_block = std::nullopt,
+      },
+      publication_{
+          .wakeup = asio::steady_timer(io_, asio::steady_timer::time_point::max()),
+          .next_block = std::nullopt,
+          .pending = std::nullopt,
       }
 {
 }
@@ -80,6 +87,12 @@ const std::optional<evm::BlockHeader>& Application::latest_block() const noexcep
     return base_.latest_block;
 }
 
+const std::optional<publication::PendingPublication>&
+Application::pending_publication() const noexcept
+{
+    return publication_.pending;
+}
+
 void Application::stop()
 {
     asio::post(io_, [this] { request_stop(); });
@@ -93,6 +106,8 @@ void Application::request_stop()
     state_ = State::stopping;
     binance_.latest_quote.reset();
     base_.latest_block.reset();
+    publication_.next_block.reset();
+    publication_.wakeup.cancel();
     binance_.gateway.stop();
     base_.gateway.stop();
     signals_.cancel();
@@ -142,6 +157,8 @@ int Application::run()
                        [this](std::exception_ptr error) { on_complete(error); });
         asio::co_spawn(io_, run_base_gateway(),
                        [this](std::exception_ptr error) { on_complete(error); });
+        asio::co_spawn(io_, run_publication(),
+                       [this](std::exception_ptr error) { on_complete(error); });
     } catch (...) {
         failure_ = std::current_exception();
         request_stop();
@@ -185,6 +202,53 @@ asio::awaitable<void> Application::run_base_gateway()
     co_await base_.gateway.run();
 }
 
+asio::awaitable<void> Application::run_publication()
+{
+    while (state_ == State::running) {
+        if (!publication_.next_block.has_value()) {
+            boost::system::error_code error;
+            co_await publication_.wakeup.async_wait(
+                asio::redirect_error(asio::use_awaitable, error));
+            if (error && error != asio::error::operation_aborted) {
+                throw boost::system::system_error(error);
+            }
+            continue;
+        }
+
+        // Consume before awaiting: heads received during processing remain queued.
+        // Coroutine parameters own their snapshots while feed state can change.
+        auto block = std::move(publication_.next_block.value());
+        publication_.next_block.reset();
+        co_await process_publication(std::move(block), binance_.latest_quote);
+    }
+}
+
+asio::awaitable<void> Application::process_publication(evm::BlockHeader block,
+                                                       std::optional<QuoteUpdate> quote)
+{
+    // Reconcile pending attempts before preparing another transaction, even if
+    // Binance is unavailable. RPC implementations and transaction signing follow
+    // separately; do not call throwing stubs or fabricate a pending transaction.
+    if (publication_.pending.has_value()) {
+        logger_->debug("Publication reconciliation deferred: block={} nonce={} "
+                       "reason=receipt RPC is not implemented",
+                       block.number, publication_.pending->nonce);
+        co_return;
+    }
+    if (!quote.has_value()) {
+        logger_->debug("Publication skipped: block={} hash={} reason=no quote", block.number,
+                       block.hash);
+        co_return;
+    }
+
+    // Once reconciliation can suspend, recheck feed state before preparing and
+    // submitting an update. A disconnect or reorg may invalidate these snapshots.
+    logger_->debug("Publication deferred: block={} hash={} symbol={} update={} "
+                   "reason=transaction publishing is not implemented",
+                   block.number, block.hash, quote->symbol, quote->update_id);
+    co_return;
+}
+
 void Application::on_market_event(market_data::MarketDataEvent event)
 {
     if (auto* quote = std::get_if<QuoteUpdate>(&event)) {
@@ -222,6 +286,7 @@ void Application::on_base_event(chains::base::BaseEvent event)
     const auto& connection = std::get<chains::base::ConnectionEvent>(event);
     if (connection.state != chains::base::GatewayState::connected) {
         base_.latest_block.reset();
+        publication_.next_block.reset();
     }
     const auto level = connection.state == chains::base::GatewayState::disconnected
                            ? spdlog::level::warn
@@ -235,8 +300,12 @@ void Application::on_base_event(chains::base::BaseEvent event)
 
 void Application::process_block(evm::BlockHeader block)
 {
+    if (state_ != State::running) {
+        return;
+    }
+    bool duplicate = false;
     if (const auto& previous = base_.latest_block; previous.has_value()) {
-        const bool duplicate = block.number == previous->number && block.hash == previous->hash;
+        duplicate = block.number == previous->number && block.hash == previous->hash;
         const bool extends_previous = block.number > previous->number &&
                                       block.number - previous->number == 1 &&
                                       block.parent_hash == previous->hash;
@@ -248,9 +317,12 @@ void Application::process_block(evm::BlockHeader block)
     }
     base_.latest_block = std::move(block);
     const auto& current = base_.latest_block.value();
-    // Coordinate transaction reconciliation and quote publication from this point.
     base_.logger->debug("Block number={} hash={} parent={}", current.number, current.hash,
                         current.parent_hash);
+    if (!duplicate) {
+        publication_.next_block = current;
+        publication_.wakeup.cancel();
+    }
 }
 
 int Application::report_result()

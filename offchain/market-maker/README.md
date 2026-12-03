@@ -3,6 +3,9 @@
 C++20 service for off-chain pricing and on-chain quote updates.
 Receives Binance Spot best bid/ask quotes and Base block headers via `newHeads`.
 Quote and block details are logged at `debug` level.
+New heads wake a single publication coroutine; queued heads are coalesced to the latest.
+The publication step currently logs its block and quote selection. Transaction preparation,
+signing, submission, and receipt reconciliation are not implemented yet.
 
 ## Build and run
 

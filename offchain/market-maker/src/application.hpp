@@ -4,9 +4,11 @@
 #include "exchanges/binance/binance_gateway.hpp"
 #include "logging/logging.hpp"
 #include "market_data/events.hpp"
+#include "publication/types.hpp"
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/signal_set.hpp>
+#include <boost/asio/steady_timer.hpp>
 
 #include <exception>
 #include <memory>
@@ -44,6 +46,7 @@ public:
     // Inspect only on the application executor or after run() returns.
     const std::optional<market_data::QuoteUpdate>& latest_quote() const noexcept;
     const std::optional<evm::BlockHeader>& latest_block() const noexcept;
+    const std::optional<publication::PendingPublication>& pending_publication() const noexcept;
 
 private:
     enum class State { created, running, stopping, finished };
@@ -60,8 +63,19 @@ private:
         std::optional<evm::BlockHeader> latest_block;
     };
 
+    struct PublicationComponents {
+        boost::asio::steady_timer wakeup;
+        // Keep only the newest head not yet consumed by the publication coroutine.
+        std::optional<evm::BlockHeader> next_block;
+        // Retain submission history across feed loss and shutdown.
+        std::optional<publication::PendingPublication> pending;
+    };
+
     boost::asio::awaitable<void> run_binance_gateway();
     boost::asio::awaitable<void> run_base_gateway();
+    boost::asio::awaitable<void> run_publication();
+    boost::asio::awaitable<void> process_publication(evm::BlockHeader block,
+                                                     std::optional<market_data::QuoteUpdate> quote);
     void on_market_event(market_data::MarketDataEvent event);
     void on_base_event(chains::base::BaseEvent event);
     void process_quote(market_data::QuoteUpdate quote);
@@ -77,6 +91,7 @@ private:
     std::shared_ptr<spdlog::logger> logger_;
     BinanceComponents binance_;
     BaseComponents base_;
+    PublicationComponents publication_;
     State state_ = State::created;
     std::exception_ptr failure_;
 };

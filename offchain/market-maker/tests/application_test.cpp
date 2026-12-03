@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <spdlog/logger.h>
+#include <spdlog/sinks/base_sink.h>
 #include <spdlog/sinks/ostream_sink.h>
 
 #include <boost/asio/post.hpp>
@@ -21,9 +22,11 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -43,6 +46,24 @@ using ServerStream = websocket::stream<tcp::socket>;
 constexpr char quote_message[] =
     R"({"u":100,"s":"ETHUSDT","b":"3456.123456789012345678","B":"2.50000000","a":"3456.20000000","A":"3.00000000"})";
 
+class MessageObserver : public spdlog::sinks::base_sink<std::mutex> {
+public:
+    explicit MessageObserver(std::function<void(std::string_view)> observer)
+        : observer_(std::move(observer))
+    {
+    }
+
+private:
+    void sink_it_(const spdlog::details::log_msg& message) override
+    {
+        observer_({message.payload.data(), message.payload.size()});
+    }
+
+    void flush_() override {}
+
+    std::function<void(std::string_view)> observer_;
+};
+
 std::shared_ptr<spdlog::logger> test_logger(std::ostream& output,
                                             spdlog::level::level_enum level = spdlog::level::debug)
 {
@@ -51,6 +72,15 @@ std::shared_ptr<spdlog::logger> test_logger(std::ostream& output,
     logger->set_pattern("[%l] [%n] %v");
     logger->set_level(level);
     return logger;
+}
+
+void await_publication(std::future<void>& notification, Application& application)
+{
+    if (notification.wait_for(2s) != std::future_status::ready) {
+        application.stop();
+        throw std::runtime_error("Timed out waiting for the publication step");
+    }
+    notification.get();
 }
 
 ApplicationOptions test_options(const std::string& port)
@@ -150,9 +180,11 @@ TEST(ApplicationLifecycle, StopBeforeRunPreventsStartupAndRunIsOneShot)
     EXPECT_EQ(application.run(), EXIT_SUCCESS);
     EXPECT_FALSE(application.latest_quote().has_value());
     EXPECT_FALSE(application.latest_block().has_value());
+    EXPECT_FALSE(application.pending_publication().has_value());
     EXPECT_EQ(logs.str().find("[binance]"), std::string::npos);
     EXPECT_EQ(logs.str().find("[base]"), std::string::npos);
     EXPECT_EQ(logs.str().find("[error]"), std::string::npos);
+    EXPECT_EQ(logs.str().find("Publication "), std::string::npos);
     EXPECT_THROW(application.run(), std::logic_error);
 }
 
@@ -277,7 +309,142 @@ TEST_F(ApplicationLoopback, StoresQuoteOnRunThreadAndClearsItOnStop)
     EXPECT_NE(logs.str().find("[debug] [binance] ETHUSDT bid=3456.123456789012345678"),
               std::string::npos);
     EXPECT_NE(logs.str().find("[info] [binance]"), std::string::npos);
+    EXPECT_EQ(logs.str().find("Publication "), std::string::npos);
+    EXPECT_FALSE(application.pending_publication().has_value());
     EXPECT_EQ(logs.str().find("failed"), std::string::npos);
+}
+
+TEST_F(ApplicationLoopback, PublicationUsesLatestQuoteWhenBlockArrives)
+{
+    std::ostringstream logs;
+    std::promise<void> processed;
+    auto processing = processed.get_future();
+    bool observed = false;
+    auto logger = test_logger(logs);
+    logger->sinks().push_back(std::make_shared<MessageObserver>([&](std::string_view message) {
+        if (!observed && message.starts_with("Publication deferred: block=100 ")) {
+            observed = true;
+            processed.set_value();
+        }
+    }));
+    Application application(options(), logger);
+    WithFeeds(
+        [&](ServerStream& binance, ServerStream& base) {
+            binance.write(asio::buffer(std::string(quote_message)));
+            auto next_quote = boost::json::parse(quote_message);
+            next_quote.as_object()["u"] = 101;
+            binance.write(asio::buffer(boost::json::serialize(next_quote)));
+            ping_and_expect_pong(binance);
+            base.write(asio::buffer(block_message("0x64", 'a', '9')));
+            await_publication(processing, application);
+
+            // A newer quote is retained but must not start another block-driven step.
+            next_quote.as_object()["u"] = 102;
+            binance.write(asio::buffer(boost::json::serialize(next_quote)));
+            ping_and_expect_pong(binance);
+            application.stop();
+            expect_peer_closed(binance.next_layer());
+            expect_peer_closed(base.next_layer());
+        },
+        [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
+    EXPECT_TRUE(observed);
+    EXPECT_FALSE(application.pending_publication().has_value());
+    const auto output = logs.str();
+    const auto marker = "[debug] [application] Publication deferred: block=100 hash=0x" +
+                        std::string(64, 'a') +
+                        " symbol=ETHUSDT update=101 "
+                        "reason=transaction publishing is not implemented";
+    const auto first_step = output.find(marker);
+    ASSERT_NE(first_step, std::string::npos);
+    EXPECT_EQ(output.find("[application] Publication ", first_step + marker.size()),
+              std::string::npos);
+    EXPECT_EQ(output.find("[error]"), std::string::npos);
+}
+
+TEST_F(ApplicationLoopback, PublicationSkipsBlockWithoutQuote)
+{
+    std::ostringstream logs;
+    std::promise<void> processed;
+    auto processing = processed.get_future();
+    bool observed = false;
+    auto logger = test_logger(logs);
+    logger->sinks().push_back(std::make_shared<MessageObserver>([&](std::string_view message) {
+        if (!observed && message.starts_with("Publication skipped: block=100 ")) {
+            observed = true;
+            processed.set_value();
+        }
+    }));
+    Application application(options(), logger);
+    WithFeeds(
+        [&](ServerStream& binance, ServerStream& base) {
+            base.write(asio::buffer(block_message("0x64", 'a', '9')));
+            await_publication(processing, application);
+            application.stop();
+            expect_peer_closed(binance.next_layer());
+            expect_peer_closed(base.next_layer());
+        },
+        [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
+    EXPECT_TRUE(observed);
+    EXPECT_FALSE(application.pending_publication().has_value());
+    EXPECT_NE(logs.str().find("Publication skipped: block=100 hash=0x" + std::string(64, 'a') +
+                              " reason=no quote"),
+              std::string::npos);
+    EXPECT_EQ(logs.str().find("Publication deferred:"), std::string::npos);
+    EXPECT_EQ(logs.str().find("[error]"), std::string::npos);
+}
+
+TEST_F(ApplicationLoopback, PublicationIgnoresExactDuplicateAndProcessesReplacementHeader)
+{
+    std::ostringstream logs;
+    std::promise<void> original_processed;
+    std::promise<void> replacement_processed;
+    std::promise<void> duplicate_inspected;
+    auto original = original_processed.get_future();
+    auto replacement = replacement_processed.get_future();
+    auto inspection = duplicate_inspected.get_future();
+    std::size_t original_steps = 0;
+    std::size_t replacement_steps = 0;
+    const auto original_message =
+        "Publication deferred: block=100 hash=0x" + std::string(64, 'a') + " ";
+    const auto replacement_message =
+        "Publication deferred: block=100 hash=0x" + std::string(64, 'b') + " ";
+    auto logger = test_logger(logs);
+    logger->sinks().push_back(std::make_shared<MessageObserver>([&](std::string_view message) {
+        if (message.starts_with(original_message) && ++original_steps == 1) {
+            original_processed.set_value();
+        }
+        if (message.starts_with(replacement_message) && ++replacement_steps == 1) {
+            replacement_processed.set_value();
+        }
+    }));
+    Application application(options(), logger);
+    WithFeeds(
+        [&](ServerStream& binance, ServerStream& base) {
+            binance.write(asio::buffer(std::string(quote_message)));
+            ping_and_expect_pong(binance);
+            base.write(asio::buffer(block_message("0x64", 'a', '9')));
+            await_publication(original, application);
+
+            base.write(asio::buffer(block_message("0x64", 'a', '9')));
+            ping_and_expect_pong(base);
+            asio::post(application.executor(), [&] {
+                EXPECT_EQ(original_steps, 1u);
+                duplicate_inspected.set_value();
+            });
+            await_publication(inspection, application);
+
+            base.write(asio::buffer(block_message("0x64", 'b', '9')));
+            await_publication(replacement, application);
+            application.stop();
+            expect_peer_closed(binance.next_layer());
+            expect_peer_closed(base.next_layer());
+        },
+        [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
+    EXPECT_EQ(original_steps, 1u);
+    EXPECT_EQ(replacement_steps, 1u);
+    EXPECT_FALSE(application.pending_publication().has_value());
+    EXPECT_NE(logs.str().find("[warning] [base] Block discontinuity:"), std::string::npos);
+    EXPECT_EQ(logs.str().find("[error]"), std::string::npos);
 }
 
 TEST_F(ApplicationLoopback, InvalidatesQuoteBeforeReconnecting)
