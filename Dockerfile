@@ -24,6 +24,7 @@ RUN apt-get update \
         ninja-build \
         openssh-client \
         procps \
+        python3 \
         ripgrep \
         unzip \
         xz-utils \
