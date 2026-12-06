@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check real Anvil newHeads delivery and graceful market-maker shutdown."""
+"""Check Application block delivery, HTTP nonce queries, and graceful shutdown."""
 
 import argparse
 from collections import deque
@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[3]
 HASH = r"0x[0-9a-fA-F]{64}"
 READY = re.compile(r"\[base\] connected(?::.*)?$")
 BLOCK = re.compile(rf"\[base\] Block number=(\d+) hash=({HASH}) parent=({HASH})$")
+NONCE = re.compile(rf"\[application\] Account nonce: block=(\d+) hash=({HASH}) "
+                   r"address=(0x[0-9a-fA-F]{40}) nonce=(\d+)$")
 STOPPED = re.compile(r"\[application\] Application stopped$")
 MAX_CHUNK = 64 * 1024
 
@@ -41,6 +43,12 @@ def positive_integer(value):
     return number
 
 
+def account_address(value):
+    if not re.fullmatch(r"0x[0-9a-fA-F]{40}", value):
+        raise argparse.ArgumentTypeError("must be a 20-byte hexadecimal address")
+    return value.lower()
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rpc-url", default=os.environ.get("ANVIL_RPC_URL", "http://anvil:8545"))
@@ -49,6 +57,9 @@ def arguments():
                         help="configuration template; the original is never modified")
     parser.add_argument("--timeout", type=positive_seconds, default=15.0,
                         help="seconds allowed for each RPC, log wait, or shutdown (default: 15)")
+    parser.add_argument("--address", type=account_address,
+                        default="0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+                        help="account whose nonce Application reads; no transactions are sent")
     parser.add_argument("--blocks", type=positive_integer, default=2)
     parser.add_argument("--output-dir", type=Path,
                         default=ROOT / "build/test-results/anvil-market-maker",
@@ -183,6 +194,7 @@ def run(args, directory, result):
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise RuntimeError(f"market-maker executable not found: {binary}; build it first")
     config = json.loads(args.config.read_text(encoding="utf-8"))
+    config["base"]["account_address"] = args.address
     config["logging"].update(level="debug", console=True, file=None)
     for transport in ("http", "websocket"):
         config["base"][transport].update(connection)
@@ -218,6 +230,28 @@ def run(args, directory, result):
                                            "keep it idle during the run")
                     result["expected_blocks"].append(block)
                     log.expect_block(process, args.timeout, block)
+                    block_tag = hex(block["number"])
+                    raw_nonce = rpc.call("eth_getTransactionCount", [args.address, block_tag])
+                    if (not isinstance(raw_nonce, str)
+                            or not re.fullmatch(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)", raw_nonce)):
+                        raise RuntimeError(f"invalid nonce quantity: {raw_nonce!r}")
+                    expected_nonce = int(raw_nonce, 16)
+
+                    def matches_nonce(line):
+                        if "[application] Account nonce:" not in line:
+                            return False
+                        match = NONCE.search(line)
+                        if (match is None or int(match[1]) != block["number"]
+                                or match[2].lower() != block["hash"]
+                                or match[3].lower() != args.address
+                                or int(match[4]) != expected_nonce):
+                            raise RuntimeError(f"unexpected account nonce: {line[-500:]}")
+                        return True
+
+                    log.wait(process, args.timeout, f"nonce for block {block_tag}", matches_nonce)
+                    result.setdefault("nonce_checks", []).append({
+                        "block": block["number"], "block_hash": block["hash"],
+                        "address": args.address, "nonce": expected_nonce})
                     previous = block
                 if process.poll() is not None:
                     raise RuntimeError(f"market maker exited before SIGINT with status {process.returncode}")
@@ -270,7 +304,7 @@ def main():
         run(args, directory, result)
         result["status"] = "passed"
         exit_code = 0
-        print(f"PASS: market maker received {args.blocks} linked Anvil blocks and stopped cleanly")
+        print(f"PASS: market maker received {args.blocks} linked Anvil blocks, queried each nonce, and stopped cleanly")
     except KeyboardInterrupt as error:
         result["error"] = str(error) or "interrupted"
         exit_code = 130

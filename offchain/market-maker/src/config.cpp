@@ -219,8 +219,8 @@ ApplicationOptions load(const std::filesystem::path& path)
                                     "idle_timeout_ms", "max_message_size_bytes"});
     const auto& reconnect = object(required(binance, "reconnect", path, "binance"), path,
                                    reconnect_path, {"initial_delay_ms", "max_delay_ms"});
-    const auto& base =
-        object(required(root, "base", path, "$"), path, "base", {"http", "websocket", "reconnect"});
+    const auto& base = object(required(root, "base", path, "$"), path, "base",
+                              {"http", "websocket", "reconnect", "account_address"});
     constexpr std::string_view http_path = "base.http";
     const auto& http = object(required(base, "http", path, "base"), path, http_path,
                               {"host", "port", "target", "tls", "connect_timeout_ms",
@@ -268,6 +268,15 @@ ApplicationOptions load(const std::filesystem::path& path)
             },
         .logging = logging_options(required(root, "logging", path, "$"), path),
     };
+    if (const auto* account = base.if_contains("account_address");
+        account != nullptr && !account->is_null()) {
+        const auto address = text_field(base, "account_address", path, "base");
+        if (address.size() != 42 || !address.starts_with("0x") ||
+            address.find_first_not_of("0123456789abcdefABCDEF", 2) != std::string::npos) {
+            fail(path, "base.account_address", "must be a 20-byte hexadecimal address");
+        }
+        options.base_account_address = address;
+    }
     if (options.binance_options.max_reconnect_delay < options.binance_options.reconnect_delay) {
         fail(path, "binance.reconnect.max_delay_ms", "must be at least initial_delay_ms");
     }

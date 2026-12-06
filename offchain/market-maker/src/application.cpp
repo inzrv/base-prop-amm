@@ -65,6 +65,7 @@ Application::Application(ApplicationOptions options, std::shared_ptr<spdlog::log
           .latest_block = std::nullopt,
       },
       publication_{
+          .account_address = std::move(options.base_account_address),
           .wakeup = asio::steady_timer(io_, asio::steady_timer::time_point::max()),
           .next_block = std::nullopt,
           .pending = std::nullopt,
@@ -226,12 +227,27 @@ asio::awaitable<void> Application::run_publication()
 asio::awaitable<void> Application::process_publication(evm::BlockHeader block,
                                                        std::optional<QuoteUpdate> quote)
 {
+    if (publication_.account_address.has_value()) {
+        if (!base_.gateway.is_connected()) {
+            co_await base_.gateway.connect();
+        }
+        if (state_ != State::running) {
+            co_return;
+        }
+        const auto nonce = co_await base_.gateway.get_transaction_count(
+            *publication_.account_address, fmt::format("0x{:x}", block.number));
+        if (state_ != State::running) {
+            co_return;
+        }
+        logger_->debug("Account nonce: block={} hash={} address={} nonce={}", block.number,
+                       block.hash, *publication_.account_address, nonce);
+    }
+
     // Reconcile pending attempts before preparing another transaction, even if
-    // Binance is unavailable. RPC implementations and transaction signing follow
-    // separately; do not call throwing stubs or fabricate a pending transaction.
+    // Binance is unavailable. Transaction signing and reconciliation follow separately.
     if (publication_.pending.has_value()) {
         logger_->debug("Publication reconciliation deferred: block={} nonce={} "
-                       "reason=receipt RPC is not implemented",
+                       "reason=publication reconciliation is not implemented",
                        block.number, publication_.pending->nonce);
         co_return;
     }

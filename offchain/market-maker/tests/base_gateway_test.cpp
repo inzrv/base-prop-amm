@@ -1,4 +1,5 @@
 #include "chains/base/base_gateway.hpp"
+#include "chains/base/rpc_error.hpp"
 
 #include <gtest/gtest.h>
 
@@ -858,6 +859,262 @@ TEST_F(BaseGatewayLoopback, StopClosesHttpWhileWebSocketIsIdle)
     EXPECT_FALSE(failure);
     EXPECT_FALSE(gateway.is_connected());
     EXPECT_FALSE(gateway.is_running());
+}
+
+void run_rpc(asio::io_context& context, asio::awaitable<void> operation)
+{
+    std::exception_ptr failure;
+    asio::co_spawn(context, std::move(operation),
+                   [&](std::exception_ptr error) { failure = error; });
+    context.run();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
+
+TEST_F(BaseGatewayLoopback, RpcMethodsReuseConnectionAndValidateParameters)
+{
+    asio::io_context context;
+    BaseGateway gateway(
+        {"127.0.0.1", port_, "/rpc", false}, ws_endpoint(), [](BaseEvent) {}, test_options());
+    const std::string hash = "0x" + std::string(64, 'a');
+    const std::string address = "0x" + std::string(40, 'b');
+    WithPeer(
+        [&](tcp::socket socket) {
+            beast::flat_buffer buffer;
+            const std::vector<std::string> methods = {"eth_chainId",
+                                                      "eth_getTransactionCount",
+                                                      "eth_call",
+                                                      "eth_sendRawTransaction",
+                                                      "eth_getTransactionReceipt",
+                                                      "eth_getTransactionReceipt",
+                                                      "eth_getTransactionReceipt"};
+            for (std::size_t i = 0; i < methods.size(); ++i) {
+                http::request<http::string_body> request;
+                http::read(socket, buffer, request);
+                EXPECT_EQ(request.target(), "/rpc");
+                EXPECT_EQ(request.method(), http::verb::post);
+                EXPECT_EQ(request[http::field::content_type], "application/json");
+                const auto body = json::parse(request.body()).as_object();
+                EXPECT_EQ(body.at("method").as_string(), methods[i]);
+                EXPECT_EQ(body.at("id").as_int64(), i + 1);
+                const auto& params = body.at("params").as_array();
+                json::value result;
+                if (i == 0) {
+                    EXPECT_TRUE(params.empty());
+                    result = "0x2105";
+                }
+                if (i == 1) {
+                    EXPECT_EQ(params, (json::array{address, "pending"}));
+                    result = "0x2";
+                }
+                if (i == 2) {
+                    EXPECT_EQ(params, (json::array{json::object{{"to", address}, {"data", "0x"}},
+                                                   "latest"}));
+                    result = "0x00ff";
+                }
+                if (i == 3) {
+                    EXPECT_EQ(params, (json::array{"0x01ab"}));
+                    result = hash;
+                }
+                if (i >= 4) {
+                    EXPECT_EQ(params, (json::array{hash}));
+                }
+                if (i >= 5) {
+                    result = json::object{{"transactionHash", hash},
+                                          {"blockHash", hash},
+                                          {"blockNumber", "0x10"},
+                                          {"status", i == 5 ? "0x1" : "0x0"}};
+                }
+                http::response<http::string_body> response{http::status::ok, 11};
+                response.body() = json::serialize(
+                    json::object{{"jsonrpc", "2.0"}, {"id", body.at("id")}, {"result", result}});
+                response.prepare_payload();
+                http::write(socket, response);
+            }
+            expect_peer_closed(socket);
+        },
+        [&] {
+            auto operation = [&]() -> asio::awaitable<void> {
+                co_await gateway.connect();
+                EXPECT_EQ(co_await gateway.chain_id(), 8453u);
+                EXPECT_EQ(co_await gateway.get_transaction_count(address), 2u);
+                market_maker::evm::ContractCall call{address, "0x"};
+                EXPECT_EQ(co_await gateway.call(call), "0x00ff");
+                EXPECT_EQ(co_await gateway.send_raw_transaction("0x01AB"), hash);
+                EXPECT_FALSE((co_await gateway.get_transaction_receipt(hash)).has_value());
+                const auto success = co_await gateway.get_transaction_receipt(hash);
+                if (success) {
+                    EXPECT_TRUE(success->succeeded);
+                    EXPECT_EQ(success->block_number, 16u);
+                } else {
+                    ADD_FAILURE();
+                }
+                const auto reverted = co_await gateway.get_transaction_receipt(hash);
+                if (reverted) {
+                    EXPECT_FALSE(reverted->succeeded);
+                } else {
+                    ADD_FAILURE();
+                }
+                gateway.stop();
+            };
+            run_rpc(context, operation());
+        });
+}
+
+class BaseRpcInvalidResponse : public BaseGatewayLoopback,
+                               public testing::WithParamInterface<std::string> {};
+TEST_P(BaseRpcInvalidResponse, RejectsInvalidResponseWithoutRetry)
+{
+    asio::io_context context;
+    BaseGateway gateway(
+        {"127.0.0.1", port_, "/", false}, ws_endpoint(), [](BaseEvent) {}, test_options());
+    WithPeer(
+        [&](tcp::socket socket) {
+            beast::flat_buffer buffer;
+            http::request<http::string_body> request;
+            http::read(socket, buffer, request);
+            http::response<http::string_body> response{http::status::ok, 11};
+            response.body() = GetParam();
+            response.prepare_payload();
+            http::write(socket, response);
+            expect_peer_closed(socket);
+        },
+        [&] {
+            auto operation = [&]() -> asio::awaitable<void> {
+                co_await gateway.connect();
+                bool rejected = false;
+                try {
+                    (void)co_await gateway.chain_id();
+                } catch (const std::runtime_error&) {
+                    rejected = true;
+                }
+                EXPECT_TRUE(rejected);
+                gateway.stop();
+            };
+            run_rpc(context, operation());
+        });
+}
+INSTANTIATE_TEST_SUITE_P(
+    RpcValidation, BaseRpcInvalidResponse,
+    testing::Values("not-json", "[]", R"({"jsonrpc":"2.0","id":2,"result":"0x1"})",
+                    R"({"jsonrpc":"2.0","id":"1","result":"0x1"})",
+                    R"({"jsonrpc":"1.0","id":1,"result":"0x1"})", R"({"jsonrpc":"2.0","id":1})",
+                    R"({"jsonrpc":"2.0","id":1,"result":"0x1","error":{}})",
+                    R"({"jsonrpc":"2.0","id":1,"result":"0x01"})",
+                    R"({"jsonrpc":"2.0","id":1,"result":"0x10000000000000000"})",
+                    R"({"jsonrpc":"2.0","id":1,"result":null})"));
+
+TEST_F(BaseGatewayLoopback, RpcErrorPreservesCodeAndData)
+{
+    asio::io_context context;
+    BaseGateway gateway(
+        {"127.0.0.1", port_, "/", false}, ws_endpoint(), [](BaseEvent) {}, test_options());
+    WithPeer(
+        [&](tcp::socket socket) {
+            beast::flat_buffer buffer;
+            http::request<http::string_body> request;
+            http::read(socket, buffer, request);
+            http::response<http::string_body> response{http::status::ok, 11};
+            response.body() =
+                R"({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rejected","data":"0xdead"}})";
+            response.prepare_payload();
+            http::write(socket, response);
+            expect_peer_closed(socket);
+        },
+        [&] {
+            auto operation = [&]() -> asio::awaitable<void> {
+                co_await gateway.connect();
+                bool rejected = false;
+                try {
+                    (void)co_await gateway.send_raw_transaction("0x01");
+                } catch (const market_maker::chains::base::RpcError& error) {
+                    rejected = true;
+                    EXPECT_EQ(error.code(), -32000);
+                    EXPECT_EQ(error.data(), R"("0xdead")");
+                }
+                EXPECT_TRUE(rejected);
+                gateway.stop();
+            };
+            run_rpc(context, operation());
+        });
+}
+
+class BaseRpcCancellation : public BaseGatewayLoopback, public testing::WithParamInterface<bool> {};
+TEST_P(BaseRpcCancellation, CancelsOutstandingRpcWithoutRetry)
+{
+    asio::io_context context;
+    auto options = test_options();
+    options.http_options.request_timeout = 50ms;
+    BaseGateway gateway({"127.0.0.1", port_, "/", false}, ws_endpoint(), [](BaseEvent) {}, options);
+    WithPeer(
+        [&](tcp::socket socket) {
+            beast::flat_buffer buffer;
+            http::request<http::string_body> request;
+            http::read(socket, buffer, request);
+            if (GetParam()) {
+                asio::post(context, [&] { gateway.stop(); });
+            }
+            expect_peer_closed(socket);
+        },
+        [&] {
+            auto operation = [&]() -> asio::awaitable<void> {
+                co_await gateway.connect();
+                bool rejected = false;
+                try {
+                    (void)co_await gateway.chain_id();
+                } catch (const boost::system::system_error& error) {
+                    rejected = true;
+                    if (GetParam()) {
+                        EXPECT_EQ(error.code(), asio::error::operation_aborted);
+                    } else {
+                        EXPECT_EQ(error.code(), beast::error::timeout);
+                    }
+                }
+                EXPECT_TRUE(rejected);
+                EXPECT_FALSE(gateway.is_connected());
+                gateway.stop();
+            };
+            run_rpc(context, operation());
+        });
+}
+INSTANTIATE_TEST_SUITE_P(RpcStopAndTimeout, BaseRpcCancellation, testing::Bool());
+
+TEST(BaseRpcValidation, RejectsInvalidInputsBeforeNetworkIo)
+{
+    asio::io_context context;
+    BaseGateway gateway({"127.0.0.1", "1", "/", false}, {"127.0.0.1", "1", "/", false},
+                        [](BaseEvent) {});
+    auto operation = [&]() -> asio::awaitable<void> {
+        bool invalid_address = false, invalid_hash = false, invalid_bytes = false,
+             disconnected = false;
+        try {
+            (void)co_await gateway.get_transaction_count("0x01");
+        } catch (const std::runtime_error&) {
+            invalid_address = true;
+        }
+        try {
+            (void)co_await gateway.get_transaction_receipt("0x01");
+        } catch (const std::runtime_error&) {
+            invalid_hash = true;
+        }
+        try {
+            (void)co_await gateway.send_raw_transaction("0x123");
+        } catch (const std::runtime_error&) {
+            invalid_bytes = true;
+        }
+        try {
+            (void)co_await gateway.chain_id();
+        } catch (const boost::system::system_error& error) {
+            disconnected = true;
+            EXPECT_EQ(error.code(), asio::error::not_connected);
+        }
+        EXPECT_TRUE(invalid_address);
+        EXPECT_TRUE(invalid_hash);
+        EXPECT_TRUE(invalid_bytes);
+        EXPECT_TRUE(disconnected);
+    };
+    run_rpc(context, operation());
 }
 
 } // namespace

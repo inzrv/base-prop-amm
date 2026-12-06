@@ -497,3 +497,31 @@ TEST_F(ConfigFile, RejectsMalformedHostsAndTargets)
 }
 
 } // namespace
+
+TEST_F(ConfigFile, LoadsOptionalAccountAddress)
+{
+    auto document = json::parse(valid_config);
+    Write(json::serialize(document));
+    EXPECT_FALSE(config::load(path_).base_account_address.has_value());
+    document.at("base").as_object()["account_address"] = nullptr;
+    Write(json::serialize(document));
+    EXPECT_FALSE(config::load(path_).base_account_address.has_value());
+    document.at("base").as_object()["account_address"] =
+        "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+    Write(json::serialize(document));
+    EXPECT_EQ(config::load(path_).base_account_address,
+              "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266");
+}
+
+TEST_F(ConfigFile, RejectsInvalidAccountAddress)
+{
+    for (const auto* invalid : {"", "0x1", "0Xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+                                "0xg39fd6e51aad88f6f4ce6ab8827279cfffb92266"}) {
+        auto document = json::parse(valid_config);
+        document.at("base").as_object()["account_address"] = invalid;
+        ExpectInvalid(document, "/base/account_address");
+    }
+    auto document = json::parse(valid_config);
+    document.at("base").as_object()["account_address"] = 42;
+    ExpectInvalid(document, "/base/account_address");
+}

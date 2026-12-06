@@ -11,7 +11,7 @@ between scenarios still need to be defined.
 
 | Test | Checks | Run individually |
 | --- | --- | --- |
-| [Anvil + market maker](integration/anvil-market-maker/README.md) | Block delivery over WebSocket and graceful shutdown | `./tests/integration/anvil-market-maker/run.sh` |
+| [Anvil + market maker](integration/anvil-market-maker/README.md) | Block delivery over WebSocket, Application HTTP nonce queries, and graceful shutdown | `./tests/integration/anvil-market-maker/run.sh` |
 
 ## Adding a test
 

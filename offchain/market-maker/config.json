@@ -15,6 +15,7 @@
     }
   },
   "base": {
+    "account_address": null,
     "http": {
       "host": "anvil",
       "port": 8545,
