@@ -661,6 +661,45 @@ INSTANTIATE_TEST_SUITE_P(
         InvalidMessage{"BinaryNotification", true, notification(), true}),
     [](const testing::TestParamInfo<InvalidMessage>& info) { return info.param.name; });
 
+TEST_F(BaseGatewayLoopback, SubscriptionRpcErrorPreservesCodeAndDataWithoutReconnect)
+{
+    asio::io_context context;
+    unsigned connection_attempts = 0;
+    BaseGateway gateway(
+        http_endpoint(), ws_endpoint(),
+        [&](BaseEvent event) {
+            if (const auto* connection = std::get_if<ConnectionEvent>(&event);
+                connection && connection->state == GatewayState::connecting &&
+                ++connection_attempts > 1) {
+                gateway.stop();
+                ADD_FAILURE() << "RPC rejection triggered a reconnect";
+            }
+        },
+        test_options());
+    WithPeer(
+        [&](tcp::socket socket) {
+            ServerStream stream(std::move(socket));
+            accept_subscription(stream);
+            const std::string response =
+                R"({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Subscriptions disabled","data":{"reason":"disabled"}}})";
+            stream.write(asio::buffer(response));
+            expect_peer_closed(stream.next_layer());
+        },
+        [&] {
+            try {
+                run_gateway(context, gateway);
+                ADD_FAILURE() << "Expected subscription RPC rejection";
+            } catch (const market_maker::chains::base::RpcError& error) {
+                EXPECT_EQ(error.code(), -32601);
+                EXPECT_NE(std::string(error.what()).find("Subscriptions disabled"),
+                          std::string::npos);
+                EXPECT_EQ(error.data(), R"({"reason":"disabled"})");
+            }
+            EXPECT_FALSE(gateway.is_running());
+        });
+    EXPECT_EQ(connection_attempts, 1u);
+}
+
 class BaseGatewaySizeLimit : public BaseGatewayLoopback,
                              public testing::WithParamInterface<bool> {};
 

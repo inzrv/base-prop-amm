@@ -1,7 +1,6 @@
 #include "base_gateway.hpp"
 #include "detail/messages.hpp"
 #include "evm/encoding.hpp"
-#include "rpc_error.hpp"
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/error.hpp>
@@ -292,34 +291,7 @@ asio::awaitable<boost::json::value> BaseGateway::rpc(std::string method, boost::
     if (response.status < 200 || response.status >= 300) {
         throw std::runtime_error("Base RPC HTTP status " + std::to_string(response.status));
     }
-    boost::system::error_code error;
-    auto message = json::parse(response.body, error);
-    if (error || !message.is_object()) {
-        throw std::runtime_error("Invalid Base RPC JSON response");
-    }
-    auto& object = message.as_object();
-    const auto& response_id = field(object, "id");
-    const bool matching_id = (response_id.is_uint64() && response_id.as_uint64() == id) ||
-                             (response_id.is_int64() && response_id.as_int64() >= 0 &&
-                              static_cast<std::uint64_t>(response_id.as_int64()) == id);
-    if (text(field(object, "jsonrpc")) != "2.0" || !matching_id || object.contains("method") ||
-        object.contains("params") || object.contains("result") == object.contains("error")) {
-        throw std::runtime_error("Invalid Base JSON-RPC response envelope");
-    }
-    if (const auto* failure = object.if_contains("error")) {
-        if (!failure->is_object()) {
-            throw std::runtime_error("Base RPC error must be an object");
-        }
-        const auto& details = failure->as_object();
-        const auto& code = field(details, "code");
-        if (!code.is_int64()) {
-            throw std::runtime_error("Base RPC error code must fit int64");
-        }
-        const auto* data = details.if_contains("data");
-        throw RpcError(code.as_int64(), text(field(details, "message")),
-                       data ? json::serialize(*data) : std::string{});
-    }
-    co_return std::move(object.at("result"));
+    co_return detail::parse_rpc_response(response.body, id);
 }
 
 asio::awaitable<evm::ChainId> BaseGateway::chain_id() &

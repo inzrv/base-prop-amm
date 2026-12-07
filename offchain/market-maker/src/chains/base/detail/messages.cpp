@@ -1,4 +1,5 @@
 #include "messages.hpp"
+#include "chains/base/rpc_error.hpp"
 #include "evm/encoding.hpp"
 
 #include <boost/json.hpp>
@@ -87,32 +88,42 @@ std::string subscription_request()
     return R"({"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]})";
 }
 
-std::string parse_subscription_response(std::string_view payload)
+json::value parse_rpc_response(std::string_view payload, std::uint64_t expected_id)
 {
-    const auto value = parse_message(payload);
-    const auto& object = value.as_object();
+    auto value = parse_message(payload);
+    auto& object = value.as_object();
     const auto& id = required(object, "id");
-    if (!((id.is_int64() && id.as_int64() == 1) || (id.is_uint64() && id.as_uint64() == 1))) {
-        throw std::runtime_error("Base subscription response must have integer request ID 1");
-    }
-    if (object.contains("method") || object.contains("params")) {
-        throw std::runtime_error(
-            "Base subscription response must not be a request or notification");
+    const bool matching_id = (id.is_uint64() && id.as_uint64() == expected_id) ||
+                             (id.is_int64() && id.as_int64() >= 0 &&
+                              static_cast<std::uint64_t>(id.as_int64()) == expected_id);
+    if (!matching_id || object.contains("method") || object.contains("params") ||
+        object.contains("result") == object.contains("error")) {
+        throw std::runtime_error("Invalid Base JSON-RPC response envelope");
     }
     if (object.contains("error")) {
-        if (object.contains("result")) {
-            throw std::runtime_error(
-                "Base subscription response must not contain both result and error");
-        }
         const auto& error = object_field(object, "error");
         const auto& code = required(error, "code");
-        if (!code.is_int64() && !code.is_uint64()) {
-            throw std::runtime_error("Base RPC error code must be an integer");
+        if (!code.is_int64()) {
+            throw std::runtime_error("Base RPC error code must fit int64");
         }
-        throw std::runtime_error("Base RPC error " + json::serialize(code) + ": " +
-                                 text_field(error, "message"));
+        const auto& message = required(error, "message");
+        if (!message.is_string()) {
+            throw std::runtime_error("Base RPC error message must be a string");
+        }
+        const auto* data = error.if_contains("data");
+        throw RpcError(code.as_int64(), std::string(message.as_string()),
+                       data ? json::serialize(*data) : std::string{});
     }
-    return text_field(object, "result");
+    return std::move(object.at("result"));
+}
+
+std::string parse_subscription_response(std::string_view payload)
+{
+    const auto result = parse_rpc_response(payload, 1);
+    if (!result.is_string() || result.as_string().empty()) {
+        throw std::runtime_error("Base subscription result must be a nonempty string");
+    }
+    return std::string(result.as_string());
 }
 
 evm::BlockHeader parse_block_notification(std::string_view payload,

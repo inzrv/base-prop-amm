@@ -1,4 +1,5 @@
 #include "chains/base/detail/messages.hpp"
+#include "chains/base/rpc_error.hpp"
 
 #include <gtest/gtest.h>
 
@@ -13,6 +14,7 @@
 
 namespace detail = market_maker::chains::base::detail;
 namespace json = boost::json;
+using market_maker::chains::base::RpcError;
 
 namespace {
 
@@ -28,6 +30,119 @@ json::value notification()
                                                         {"hash", "0x" + std::string(64, 'A')},
                                                         {"parentHash", "0x" + std::string(64, 'B')},
                                                         {"timestamp", "0x6553f100"}}}}}};
+}
+
+void expect_protocol_error(std::string_view payload, std::uint64_t expected_id = 1)
+{
+    try {
+        (void)detail::parse_rpc_response(payload, expected_id);
+        ADD_FAILURE() << "Malformed response was accepted";
+    } catch (const RpcError& error) {
+        ADD_FAILURE() << "Malformed response was reported as a node rejection: " << error.what();
+    } catch (const std::runtime_error&) {
+        SUCCEED();
+    }
+}
+
+TEST(BaseMessages, RpcResponseOwnsResultsOfEveryJsonType)
+{
+    for (const std::string result : {"null", "true", "42", "1.5", R"("")", R"("0x123")",
+                                     R"([1,"two"])", R"({"nested":{"value":"owned"}})"}) {
+        SCOPED_TRACE(result);
+        std::string payload = R"({"jsonrpc":"2.0","id":7,"result":)" + result + '}';
+        const auto parsed = detail::parse_rpc_response(payload, 7);
+        payload.assign(payload.size(), 'x');
+        EXPECT_EQ(parsed, json::parse(result));
+    }
+}
+
+TEST(BaseMessages, MatchesRequestIdsAcrossTheUnsignedRange)
+{
+    for (const auto id : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{1} << 63u,
+                          std::numeric_limits<std::uint64_t>::max()}) {
+        const auto payload =
+            json::serialize(json::object{{"jsonrpc", "2.0"}, {"id", id}, {"result", "ok"}});
+        EXPECT_EQ(detail::parse_rpc_response(payload, id), "ok");
+        expect_protocol_error(payload, id == 0 ? 1 : 0);
+    }
+    for (const std::string id : {"-1", "1.0", R"("1")", "null", "true", "[]", "{}"}) {
+        SCOPED_TRACE(id);
+        expect_protocol_error(R"({"jsonrpc":"2.0","id":)" + id + R"(,"result":"ok"})");
+    }
+}
+
+TEST(BaseMessages, RejectsMalformedRpcResponseEnvelopes)
+{
+    for (const std::string payload : {
+             "{",
+             "[]",
+             "null",
+             "{}",
+             R"({"jsonrpc":"1.0","id":1,"result":null})",
+             R"({"jsonrpc":2,"id":1,"result":null})",
+             R"({"id":1,"result":null})",
+             R"({"jsonrpc":"2.0","result":null})",
+             R"({"jsonrpc":"2.0","id":1})",
+             R"({"jsonrpc":"2.0","id":1,"result":null,"error":{"code":1,"message":"denied"}})",
+             R"({"jsonrpc":"2.0","id":1,"result":null,"method":"eth_call"})",
+             R"({"jsonrpc":"2.0","id":1,"result":null,"params":[]})",
+             R"({"jsonrpc":"2.0","id":1,"result":null} trailing)",
+         }) {
+        SCOPED_TRACE(payload);
+        expect_protocol_error(payload);
+    }
+}
+
+TEST(BaseMessages, RpcErrorPreservesStructuredDataAndDistinguishesAbsentFromNull)
+{
+    for (const std::string data :
+         {"", "null", R"("0xdead")", R"({"reason":"denied","retry":false})", R"([1,"detail"])"}) {
+        SCOPED_TRACE(data);
+        json::object error{{"code", -32000}, {"message", "rejected"}};
+        if (!data.empty()) {
+            error["data"] = json::parse(data);
+        }
+        const auto payload =
+            json::serialize(json::object{{"jsonrpc", "2.0"}, {"id", 7}, {"error", error}});
+        try {
+            (void)detail::parse_rpc_response(payload, 7);
+            FAIL() << "RPC error was accepted as a result";
+        } catch (const RpcError& failure) {
+            EXPECT_EQ(failure.code(), -32000);
+            EXPECT_NE(std::string(failure.what()).find("rejected"), std::string::npos);
+            EXPECT_EQ(failure.data(), data);
+        }
+    }
+}
+
+TEST(BaseMessages, AcceptsInt64ErrorCodesAndEmptyErrorMessages)
+{
+    for (const auto code : {std::numeric_limits<std::int64_t>::min(), std::int64_t{0},
+                            std::numeric_limits<std::int64_t>::max()}) {
+        const auto payload =
+            json::serialize(json::object{{"jsonrpc", "2.0"},
+                                         {"id", 1},
+                                         {"error", json::object{{"code", code}, {"message", ""}}}});
+        try {
+            (void)detail::parse_rpc_response(payload, 1);
+            FAIL() << "RPC error was accepted as a result";
+        } catch (const RpcError& failure) {
+            EXPECT_EQ(failure.code(), code);
+            EXPECT_TRUE(failure.data().empty());
+        }
+    }
+}
+
+TEST(BaseMessages, RejectsMalformedRpcErrorsAsProtocolErrors)
+{
+    for (const std::string error :
+         {"null", "true", "[]", "{}", R"({"code":-1})", R"({"message":"denied"})",
+          R"({"code":"-1","message":"denied"})", R"({"code":1.0,"message":"denied"})",
+          R"({"code":true,"message":"denied"})", R"({"code":1,"message":null})",
+          R"({"code":9223372036854775808,"message":"denied"})"}) {
+        SCOPED_TRACE(error);
+        expect_protocol_error(R"({"jsonrpc":"2.0","id":1,"error":)" + error + '}');
+    }
 }
 
 TEST(BaseMessages, BuildsNewHeadsSubscriptionRequest)
@@ -86,9 +201,11 @@ TEST(BaseMessages, PreservesRpcErrorDetails)
 {
     try {
         detail::parse_subscription_response(
-            R"({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Subscriptions disabled"}})");
+            R"({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Subscriptions disabled","data":{"reason":"disabled"}}})");
         FAIL() << "RPC error was accepted as a subscription";
-    } catch (const std::runtime_error& error) {
+    } catch (const RpcError& error) {
+        EXPECT_EQ(error.code(), -32601);
+        EXPECT_EQ(error.data(), R"({"reason":"disabled"})");
         const std::string message(error.what());
         EXPECT_NE(message.find("-32601"), std::string::npos);
         EXPECT_NE(message.find("Subscriptions disabled"), std::string::npos);

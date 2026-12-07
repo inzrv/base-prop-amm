@@ -47,6 +47,7 @@ public:
     // Invalid messages, rejected subscriptions/handshakes, TLS handshake SSL
     // errors, and callback exceptions terminate run(). Subscription setup times
     // out independently of WebSocket idle detection.
+    // JSON-RPC subscription rejections preserve code/message/data in RpcError.
     // This is a live feed: missed heads are not replayed. Consumers must reconcile
     // history after reconnects or discontinuities, including reorganizations.
     // Duplicate heights and replacement headers are delivered without filtering.
@@ -54,6 +55,7 @@ public:
 
     // RPC calls require connect(). Only one HTTP operation may be active.
     // No automatic reconnect or retry, including after an ambiguous submission failure.
+    // JSON-RPC node errors throw RpcError; malformed responses throw std::runtime_error.
     boost::asio::awaitable<evm::ChainId> chain_id() &;
     boost::asio::awaitable<evm::Nonce>
     get_transaction_count(evm::Address address, evm::BlockParameter block = "pending") &;

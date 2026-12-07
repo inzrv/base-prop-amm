@@ -2,6 +2,9 @@
 
 #include "evm/types.hpp"
 
+#include <boost/json/value.hpp>
+
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -9,8 +12,13 @@ namespace market_maker::chains::base::detail {
 
 std::string subscription_request();
 
+// Validate a JSON-RPC response and return its owning result (including null).
+// Node errors throw RpcError with code/message/data; malformed responses throw
+// std::runtime_error. Request IDs must be matching unsigned 64-bit integers.
+boost::json::value parse_rpc_response(std::string_view payload, std::uint64_t expected_id);
+
 // Parse the response to request 1 and return its opaque subscription ID.
-// Invalid messages and JSON-RPC errors throw std::runtime_error.
+// Uses the same envelope/error rules as parse_rpc_response; result must be nonempty text.
 std::string parse_subscription_response(std::string_view payload);
 
 // Parse a newHeads notification for the acknowledged subscription.
