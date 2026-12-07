@@ -54,18 +54,18 @@ public:
 
     // RPC calls require connect(). Only one HTTP operation may be active.
     // No automatic reconnect or retry, including after an ambiguous submission failure.
-    boost::asio::awaitable<std::uint64_t> chain_id() &;
-    boost::asio::awaitable<std::uint64_t> get_transaction_count(std::string address,
-                                                                std::string block = "pending") &;
-    boost::asio::awaitable<std::string> call(evm::ContractCall request,
-                                             std::string block = "latest") &;
+    boost::asio::awaitable<evm::ChainId> chain_id() &;
+    boost::asio::awaitable<evm::Nonce>
+    get_transaction_count(evm::Address address, evm::BlockParameter block = "pending") &;
+    boost::asio::awaitable<evm::HexData> call(evm::ContractCall request,
+                                              evm::BlockParameter block = "latest") &;
 
     // The signed transaction and returned transaction hash use 0x-prefixed hex.
-    boost::asio::awaitable<std::string> send_raw_transaction(std::string signed_transaction) &;
+    boost::asio::awaitable<evm::Hash> send_raw_transaction(evm::HexData signed_transaction) &;
 
     // Returns nullopt when no receipt is found. Hashes use 0x-prefixed hex.
     boost::asio::awaitable<std::optional<evm::TransactionReceipt>>
-    get_transaction_receipt(std::string transaction_hash) &;
+    get_transaction_receipt(evm::Hash transaction_hash) &;
 
     // Cancel both transports and subscription/reconnect waits. run() then completes
     // normally. Keep this object alive until all operations have completed.

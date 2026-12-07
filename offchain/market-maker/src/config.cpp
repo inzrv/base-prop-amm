@@ -1,5 +1,6 @@
 #include "config.hpp"
 
+#include "evm/encoding.hpp"
 #include "network/detail/connection.hpp"
 
 #include <boost/json.hpp>
@@ -271,9 +272,10 @@ ApplicationOptions load(const std::filesystem::path& path)
     if (const auto* account = base.if_contains("account_address");
         account != nullptr && !account->is_null()) {
         const auto address = text_field(base, "account_address", path, "base");
-        if (address.size() != 42 || !address.starts_with("0x") ||
-            address.find_first_not_of("0123456789abcdefABCDEF", 2) != std::string::npos) {
-            fail(path, "base.account_address", "must be a 20-byte hexadecimal address");
+        try {
+            evm::validate_address(address);
+        } catch (const std::runtime_error& error) {
+            fail(path, "base.account_address", error.what());
         }
         options.base_account_address = address;
     }

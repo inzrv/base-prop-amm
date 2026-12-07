@@ -1,6 +1,7 @@
 #pragma once
 
 #include "chains/base/base_gateway.hpp"
+#include "evm/types.hpp"
 #include "exchanges/binance/binance_gateway.hpp"
 #include "logging/logging.hpp"
 #include "market_data/events.hpp"
@@ -13,7 +14,6 @@
 #include <exception>
 #include <memory>
 #include <optional>
-#include <string>
 
 namespace market_maker {
 
@@ -24,7 +24,7 @@ struct ApplicationOptions {
     network::WsEndpoint base_ws_endpoint;
     chains::base::BaseGatewayOptions base_options;
     logging::Options logging;
-    std::optional<std::string> base_account_address = std::nullopt;
+    std::optional<evm::Address> base_account_address = std::nullopt;
 };
 
 class Application {
@@ -66,7 +66,7 @@ private:
     };
 
     struct PublicationComponents {
-        std::optional<std::string> account_address;
+        std::optional<evm::Address> account_address;
         boost::asio::steady_timer wakeup;
         // Keep only the newest head not yet consumed by the publication coroutine.
         std::optional<evm::BlockHeader> next_block;

@@ -15,6 +15,10 @@ add_library(market-maker-json src/json.cpp)
 target_link_libraries(market-maker-json PUBLIC Boost::headers)
 target_compile_features(market-maker-json PUBLIC cxx_std_20)
 
+add_library(market-maker-evm src/evm/encoding.cpp)
+target_include_directories(market-maker-evm PUBLIC src)
+target_compile_features(market-maker-evm PUBLIC cxx_std_20)
+
 add_library(market-maker-network
     src/network/detail/connection.cpp
     src/network/ws_client.cpp
@@ -32,7 +36,8 @@ target_link_libraries(market-maker-binance PUBLIC market-maker-network PRIVATE m
 add_library(market-maker-base
     src/chains/base/base_gateway.cpp
     src/chains/base/detail/messages.cpp)
-target_link_libraries(market-maker-base PUBLIC market-maker-network PRIVATE market-maker-json)
+target_link_libraries(market-maker-base PUBLIC market-maker-network market-maker-evm
+                                      PRIVATE market-maker-json)
 
 add_library(market-maker-application src/application.cpp src/config.cpp)
 target_link_libraries(market-maker-application PUBLIC market-maker-binance market-maker-base
@@ -43,7 +48,7 @@ add_executable(market-maker src/main.cpp)
 target_link_libraries(market-maker PRIVATE market-maker-application)
 
 foreach(target market-maker market-maker-network market-maker-json market-maker-binance
-               market-maker-base market-maker-logging market-maker-application)
+               market-maker-base market-maker-logging market-maker-application market-maker-evm)
     set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
@@ -53,6 +58,8 @@ endforeach()
 include(CTest)
 if(BUILD_TESTING)
     find_package(GTest REQUIRED)
+    add_executable(evm-encoding-test tests/evm_encoding_test.cpp)
+    target_link_libraries(evm-encoding-test PRIVATE market-maker-evm)
     add_executable(ws-client-test tests/ws_client_test.cpp)
     add_executable(http-client-test tests/http_client_test.cpp)
     add_executable(tls-client-test tests/tls_client_test.cpp)
@@ -81,7 +88,7 @@ if(BUILD_TESTING)
     include(GoogleTest)
     foreach(target ws-client-test http-client-test tls-client-test connection-helpers-test
                    binance-messages-test binance-gateway-test application-test config-test
-                   logging-test base-messages-test base-gateway-test)
+                   logging-test base-messages-test base-gateway-test evm-encoding-test)
         target_link_libraries(${target} PRIVATE GTest::gtest_main)
         set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

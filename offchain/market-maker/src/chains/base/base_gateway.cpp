@@ -1,5 +1,6 @@
 #include "base_gateway.hpp"
 #include "detail/messages.hpp"
+#include "evm/encoding.hpp"
 #include "rpc_error.hpp"
 
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -12,11 +13,9 @@
 #include <boost/system/system_error.hpp>
 #include <boost/json.hpp>
 
-#include <charconv>
 #include <exception>
 #include <limits>
 #include <stdexcept>
-#include <string_view>
 #include <utility>
 
 namespace market_maker::chains::base {
@@ -75,45 +74,6 @@ std::string text(const json::value& value)
         throw std::runtime_error("Base RPC result must be a string");
     }
     return std::string(value.as_string());
-}
-
-std::uint64_t quantity(std::string_view value)
-{
-    if (!value.starts_with("0x") || value.size() < 3 || (value.size() > 3 && value[2] == '0')) {
-        throw std::runtime_error("Invalid Base RPC hexadecimal quantity");
-    }
-    std::uint64_t result = 0;
-    const auto end = value.data() + value.size();
-    const auto [position, error] = std::from_chars(value.data() + 2, end, result, 16);
-    if (error != std::errc{} || position != end) {
-        throw std::runtime_error("Base RPC quantity must fit uint64");
-    }
-    return result;
-}
-
-std::string hex(std::string value, std::optional<std::size_t> bytes = std::nullopt)
-{
-    if (!value.starts_with("0x") || value.size() % 2 != 0 ||
-        (bytes && value.size() != 2 + 2 * *bytes)) {
-        throw std::runtime_error("Invalid Base RPC hexadecimal data length");
-    }
-    for (std::size_t i = 2; i < value.size(); ++i) {
-        auto& ch = value[i];
-        if (ch >= 'A' && ch <= 'F') {
-            ch = static_cast<char>(ch - 'A' + 'a');
-        } else if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
-            throw std::runtime_error("Invalid Base RPC hexadecimal data digit");
-        }
-    }
-    return value;
-}
-
-void block_tag(const std::string& block)
-{
-    if (block != "latest" && block != "pending" && block != "earliest" && block != "safe" &&
-        block != "finalized") {
-        (void)quantity(block);
-    }
 }
 
 const json::value& field(const json::object& object, const char* name)
@@ -362,47 +322,48 @@ asio::awaitable<boost::json::value> BaseGateway::rpc(std::string method, boost::
     co_return std::move(object.at("result"));
 }
 
-asio::awaitable<std::uint64_t> BaseGateway::chain_id() &
+asio::awaitable<evm::ChainId> BaseGateway::chain_id() &
 {
     const auto result = co_await rpc("eth_chainId", {});
-    co_return quantity(text(result));
+    co_return evm::parse_quantity_u64(text(result));
 }
 
-asio::awaitable<std::uint64_t> BaseGateway::get_transaction_count(std::string address,
-                                                                  std::string block) &
+asio::awaitable<evm::Nonce> BaseGateway::get_transaction_count(evm::Address address,
+                                                               evm::BlockParameter block) &
 {
-    address = hex(std::move(address), 20);
-    block_tag(block);
+    address = evm::normalize_address(std::move(address));
+    evm::validate_block_parameter(block);
     json::array params{address, block};
     const auto result = co_await rpc("eth_getTransactionCount", std::move(params));
-    co_return quantity(text(result));
+    co_return evm::parse_quantity_u64(text(result));
 }
 
-asio::awaitable<std::string> BaseGateway::call(evm::ContractCall request, std::string block) &
+asio::awaitable<evm::HexData> BaseGateway::call(evm::ContractCall request,
+                                                evm::BlockParameter block) &
 {
-    request.to = hex(std::move(request.to), 20);
-    request.data = hex(std::move(request.data));
-    block_tag(block);
+    request.to = evm::normalize_address(std::move(request.to));
+    request.data = evm::normalize_hex_data(std::move(request.data));
+    evm::validate_block_parameter(block);
     json::array params{json::object{{"to", request.to}, {"data", request.data}}, block};
     const auto result = co_await rpc("eth_call", std::move(params));
-    co_return hex(text(result));
+    co_return evm::normalize_hex_data(text(result));
 }
 
-asio::awaitable<std::string> BaseGateway::send_raw_transaction(std::string signed_transaction) &
+asio::awaitable<evm::Hash> BaseGateway::send_raw_transaction(evm::HexData signed_transaction) &
 {
-    signed_transaction = hex(std::move(signed_transaction));
+    signed_transaction = evm::normalize_hex_data(std::move(signed_transaction));
     if (signed_transaction.size() == 2) {
         throw std::invalid_argument("Signed transaction must not be empty");
     }
     json::array params{signed_transaction};
     const auto result = co_await rpc("eth_sendRawTransaction", std::move(params));
-    co_return hex(text(result), 32);
+    co_return evm::normalize_hash(text(result));
 }
 
 asio::awaitable<std::optional<evm::TransactionReceipt>>
-BaseGateway::get_transaction_receipt(std::string transaction_hash) &
+BaseGateway::get_transaction_receipt(evm::Hash transaction_hash) &
 {
-    transaction_hash = hex(std::move(transaction_hash), 32);
+    transaction_hash = evm::normalize_hash(std::move(transaction_hash));
     json::array params{transaction_hash};
     const auto result = co_await rpc("eth_getTransactionReceipt", std::move(params));
     if (result.is_null()) {
@@ -412,13 +373,14 @@ BaseGateway::get_transaction_receipt(std::string transaction_hash) &
         throw std::runtime_error("Base receipt must be an object or null");
     }
     const auto& receipt = result.as_object();
-    const auto hash = hex(text(field(receipt, "transactionHash")), 32);
-    const auto status = quantity(text(field(receipt, "status")));
+    const auto hash = evm::normalize_hash(text(field(receipt, "transactionHash")));
+    const auto status = evm::parse_quantity_u64(text(field(receipt, "status")));
     if (hash != transaction_hash || status > 1) {
         throw std::runtime_error("Base receipt has unexpected transaction hash or status");
     }
-    co_return evm::TransactionReceipt{hash, hex(text(field(receipt, "blockHash")), 32),
-                                      quantity(text(field(receipt, "blockNumber"))), status == 1};
+    co_return evm::TransactionReceipt{hash, evm::normalize_hash(text(field(receipt, "blockHash"))),
+                                      evm::parse_quantity_u64(text(field(receipt, "blockNumber"))),
+                                      status == 1};
 }
 
 void BaseGateway::stop()

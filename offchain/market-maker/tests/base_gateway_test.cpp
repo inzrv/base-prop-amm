@@ -1087,7 +1087,7 @@ TEST(BaseRpcValidation, RejectsInvalidInputsBeforeNetworkIo)
                         [](BaseEvent) {});
     auto operation = [&]() -> asio::awaitable<void> {
         bool invalid_address = false, invalid_hash = false, invalid_bytes = false,
-             disconnected = false;
+             empty_transaction = false, disconnected = false;
         try {
             (void)co_await gateway.get_transaction_count("0x01");
         } catch (const std::runtime_error&) {
@@ -1104,6 +1104,11 @@ TEST(BaseRpcValidation, RejectsInvalidInputsBeforeNetworkIo)
             invalid_bytes = true;
         }
         try {
+            (void)co_await gateway.send_raw_transaction("0x");
+        } catch (const std::invalid_argument&) {
+            empty_transaction = true;
+        }
+        try {
             (void)co_await gateway.chain_id();
         } catch (const boost::system::system_error& error) {
             disconnected = true;
@@ -1112,6 +1117,7 @@ TEST(BaseRpcValidation, RejectsInvalidInputsBeforeNetworkIo)
         EXPECT_TRUE(invalid_address);
         EXPECT_TRUE(invalid_hash);
         EXPECT_TRUE(invalid_bytes);
+        EXPECT_TRUE(empty_transaction);
         EXPECT_TRUE(disconnected);
     };
     run_rpc(context, operation());

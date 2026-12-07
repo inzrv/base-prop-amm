@@ -1,4 +1,5 @@
 #include "application.hpp"
+#include "evm/encoding.hpp"
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/error.hpp>
@@ -235,7 +236,7 @@ asio::awaitable<void> Application::process_publication(evm::BlockHeader block,
             co_return;
         }
         const auto nonce = co_await base_.gateway.get_transaction_count(
-            *publication_.account_address, fmt::format("0x{:x}", block.number));
+            *publication_.account_address, evm::format_quantity_u64(block.number));
         if (state_ != State::running) {
             co_return;
         }

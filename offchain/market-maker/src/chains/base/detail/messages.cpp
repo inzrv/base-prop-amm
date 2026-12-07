@@ -1,13 +1,13 @@
 #include "messages.hpp"
+#include "evm/encoding.hpp"
 
 #include <boost/json.hpp>
 
-#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
-#include <system_error>
+#include <utility>
 
 namespace market_maker::chains::base::detail {
 namespace {
@@ -63,38 +63,21 @@ json::value parse_message(std::string_view payload)
 std::uint64_t quantity_field(const json::object& object, const char* field)
 {
     const auto text = text_field(object, field);
-    const std::string_view digits(text);
-    if (digits.size() < 3 || !digits.starts_with("0x") || (digits.size() > 3 && digits[2] == '0')) {
-        throw std::runtime_error("Base header field '" + std::string(field) +
-                                 "' must be a canonical hexadecimal quantity");
+    try {
+        return evm::parse_quantity_u64(text);
+    } catch (const std::runtime_error& error) {
+        throw std::runtime_error("Base header field '" + std::string(field) + "': " + error.what());
     }
-    std::uint64_t number = 0;
-    const auto end = digits.data() + digits.size();
-    const auto [position, error] = std::from_chars(digits.data() + 2, end, number, 16);
-    if (error != std::errc{} || position != end) {
-        throw std::runtime_error("Base header field '" + std::string(field) +
-                                 "' must fit an unsigned 64-bit hexadecimal quantity");
-    }
-    return number;
 }
 
-std::string hash_field(const json::object& object, const char* field)
+evm::Hash hash_field(const json::object& object, const char* field)
 {
     auto text = text_field(object, field);
-    if (text.size() != 66 || !text.starts_with("0x")) {
-        throw std::runtime_error("Base header field '" + std::string(field) +
-                                 "' must be a 32-byte hexadecimal hash");
+    try {
+        return evm::normalize_hash(std::move(text));
+    } catch (const std::runtime_error& error) {
+        throw std::runtime_error("Base header field '" + std::string(field) + "': " + error.what());
     }
-    for (std::size_t index = 2; index < text.size(); ++index) {
-        auto& ch = text[index];
-        if (ch >= 'A' && ch <= 'F') {
-            ch = static_cast<char>(ch - 'A' + 'a');
-        } else if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
-            throw std::runtime_error("Base header field '" + std::string(field) +
-                                     "' must be a 32-byte hexadecimal hash");
-        }
-    }
-    return text;
 }
 
 } // namespace
