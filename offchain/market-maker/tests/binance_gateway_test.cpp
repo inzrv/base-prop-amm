@@ -1,26 +1,24 @@
 #include "exchanges/binance/binance_gateway.hpp"
 #include "gateways/events.hpp"
+#include "support/io.hpp"
+#include "support/loopback.hpp"
+#include "support/network.hpp"
 
 #include <gtest/gtest.h>
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
-#include <boost/asio/read.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
 
 #include <algorithm>
-#include <array>
-#include <cerrno>
 #include <chrono>
 #include <exception>
-#include <functional>
 #include <future>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -36,10 +34,14 @@ using market_maker::gateways::ConnectionEvent;
 using market_maker::gateways::GatewayState;
 using market_maker::market_data::MarketDataEvent;
 using market_maker::market_data::QuoteUpdate;
-using market_maker::network::WsEndpoint;
+using market_maker::network::Endpoint;
 using namespace std::chrono_literals;
 
 namespace {
+
+namespace support = market_maker::test_support;
+using support::drain_until_peer_closed;
+using support::ping_and_expect_pong;
 
 using ServerStream = websocket::stream<tcp::socket>;
 
@@ -60,28 +62,12 @@ BinanceGatewayOptions test_options()
 
 void run_gateway(asio::io_context& context, BinanceGateway& gateway)
 {
-    std::exception_ptr failure;
-    bool completed = false;
-    context.restart();
-    asio::co_spawn(context, gateway.run(), [&](std::exception_ptr error) {
-        failure = error;
-        completed = true;
-        context.stop();
-    });
-    context.run();
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
-    if (!completed) {
-        throw std::logic_error("Gateway completion handler was not called");
-    }
+    support::run_operation(context, gateway.run());
 }
 
 void accept_feed(ServerStream& stream)
 {
-    beast::flat_buffer buffer;
-    http::request<http::string_body> request;
-    http::read(stream.next_layer(), buffer, request);
+    const auto request = support::read_request(stream.next_layer());
     EXPECT_EQ(request.target(), "/ws/ethusdt@bookTicker");
     EXPECT_TRUE(websocket::is_upgrade(request));
     stream.accept(request);
@@ -89,42 +75,12 @@ void accept_feed(ServerStream& stream)
 
 void deny_upgrade(tcp::socket& socket)
 {
-    beast::flat_buffer buffer;
-    http::request<http::string_body> request;
-    http::read(socket, buffer, request);
+    (void)support::read_request(socket);
     http::response<http::string_body> response{http::status::forbidden, 11};
     response.body() = "Feed access denied";
     response.keep_alive(false);
     response.prepare_payload();
     http::write(socket, response);
-}
-
-void expect_peer_closed(tcp::socket& socket)
-{
-    std::array<char, 1024> bytes{};
-    beast::error_code error;
-    while (!error) {
-        socket.read_some(asio::buffer(bytes), error);
-    }
-    EXPECT_TRUE(error == asio::error::eof || error == asio::error::connection_reset)
-        << error.message();
-}
-
-void ping_and_expect_pong(ServerStream& stream)
-{
-    stream.ping(websocket::ping_data("probe"));
-    // A pong proves that the gateway has entered the client's receive operation.
-    std::array<unsigned char, 2> header{};
-    asio::read(stream.next_layer(), asio::buffer(header));
-    ASSERT_EQ(header[0], 0x8a);
-    ASSERT_EQ(header[1], 0x85);
-    std::array<unsigned char, 9> payload{};
-    asio::read(stream.next_layer(), asio::buffer(payload));
-    std::string pong;
-    for (std::size_t i = 0; i < 5; ++i) {
-        pong.push_back(static_cast<char>(payload[4 + i] ^ payload[i % 4]));
-    }
-    EXPECT_EQ(pong, "probe");
 }
 
 void record_state(const MarketDataEvent& event, std::vector<GatewayState>& states)
@@ -136,7 +92,7 @@ void record_state(const MarketDataEvent& event, std::vector<GatewayState>& state
 
 TEST(BinanceGatewayValidation, RejectsInvalidOptionsAndMissingHandler)
 {
-    const WsEndpoint endpoint{"127.0.0.1", "80", "/ws/ethusdt@bookTicker", false};
+    const Endpoint endpoint{"127.0.0.1", "80", "/ws/ethusdt@bookTicker", false};
     const auto handler = [](MarketDataEvent) {};
     EXPECT_THROW(BinanceGateway(endpoint, {}), std::invalid_argument);
     for (const auto delay : {0ms, -1ms}) {
@@ -155,70 +111,12 @@ TEST(BinanceGatewayValidation, RejectsInvalidOptionsAndMissingHandler)
     EXPECT_FALSE(gateway.is_running());
 }
 
-class BinanceGatewayLoopback : public testing::Test {
+class BinanceGatewayLoopback : public support::LoopbackTest {
 protected:
-    void SetUp() override
-    {
-        beast::error_code error;
-        try {
-            acceptor_.open(tcp::v4());
-            acceptor_.bind({asio::ip::address_v4::loopback(), 0});
-            acceptor_.listen(asio::socket_base::max_listen_connections);
-        } catch (const boost::system::system_error& failure) {
-            error = failure.code();
-        }
-        if (error.value() == EPERM || error.value() == EACCES) {
-            GTEST_SKIP() << "Loopback sockets unavailable: " << error.message();
-        }
-        ASSERT_FALSE(error) << error.message();
-        port_ = std::to_string(acceptor_.local_endpoint().port());
-    }
-
-    WsEndpoint endpoint() const
+    Endpoint endpoint() const
     {
         return {"127.0.0.1", port_, "/ws/ethusdt@bookTicker", false};
     }
-
-    void WithServer(const std::function<void()>& server_action,
-                    const std::function<void()>& client_action)
-    {
-        std::exception_ptr server_failure;
-        std::thread server([&] {
-            try {
-                server_action();
-            } catch (...) {
-                server_failure = std::current_exception();
-            }
-        });
-        std::exception_ptr client_failure;
-        try {
-            client_action();
-        } catch (...) {
-            client_failure = std::current_exception();
-        }
-        // CTest's per-case timeout bounds blocked I/O on regressions.
-        server.join();
-        EXPECT_NO_THROW({
-            if (server_failure) {
-                std::rethrow_exception(server_failure);
-            }
-        });
-        EXPECT_NO_THROW({
-            if (client_failure) {
-                std::rethrow_exception(client_failure);
-            }
-        });
-    }
-
-    void WithPeer(const std::function<void(tcp::socket)>& server_action,
-                  const std::function<void()>& client_action)
-    {
-        WithServer([&] { server_action(acceptor_.accept()); }, client_action);
-    }
-
-    asio::io_context server_context_;
-    tcp::acceptor acceptor_{server_context_};
-    std::string port_;
 };
 
 TEST_F(BinanceGatewayLoopback, DeliversOwningQuotesWithNoncontiguousUpdateIds)
@@ -232,7 +130,7 @@ TEST_F(BinanceGatewayLoopback, DeliversOwningQuotesWithNoncontiguousUpdateIds)
             accept_feed(stream);
             stream.write(asio::buffer(std::string(first_quote)));
             stream.write(asio::buffer(std::string(next_quote)));
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] {
             asio::io_context context;
@@ -293,14 +191,14 @@ TEST_P(BinanceGatewayReconnect, ReconnectsAndRestoresUrlSubscription)
                     break;
                 case DisconnectMode::server_shutdown:
                     stream.write(asio::buffer(std::string(R"({"e":"serverShutdown","E":1})")));
-                    expect_peer_closed(stream.next_layer());
+                    drain_until_peer_closed(stream.next_layer());
                     break;
                 }
             }
             ServerStream stream(acceptor_.accept());
             accept_feed(stream);
             stream.write(asio::buffer(std::string(next_quote)));
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] {
             asio::io_context context;
@@ -358,7 +256,7 @@ TEST_F(BinanceGatewayLoopback, StopCancelsPendingHandshake)
             EXPECT_EQ(request.target(), "/ws/ethusdt@bookTicker");
             // The request arrived, but the unanswered WebSocket handshake is pending.
             asio::post(context, [&] { gateway.stop(); });
-            expect_peer_closed(socket);
+            drain_until_peer_closed(socket);
         },
         [&] {
             run_gateway(context, gateway);
@@ -379,7 +277,7 @@ TEST_F(BinanceGatewayLoopback, StopCancelsPendingRead)
             accept_feed(stream);
             ping_and_expect_pong(stream);
             asio::post(context, [&] { gateway.stop(); });
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] {
             run_gateway(context, gateway);
@@ -440,7 +338,7 @@ TEST_F(BinanceGatewayLoopback, StopFromConnectedCallbackAllowsExplicitRestart)
             for (unsigned i = 0; i < 2; ++i) {
                 ServerStream stream(acceptor_.accept());
                 accept_feed(stream);
-                expect_peer_closed(stream.next_layer());
+                drain_until_peer_closed(stream.next_layer());
             }
         },
         [&] {
@@ -485,7 +383,7 @@ TEST_F(BinanceGatewayLoopback, ConcurrentRunIsRejectedWithoutDisruptingActiveRun
             });
             duplicate_completion.get();
             stream.write(asio::buffer(std::string(first_quote)));
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] {
             run_gateway(context, gateway);
@@ -506,7 +404,7 @@ TEST_F(BinanceGatewayLoopback, MalformedMessagesFailWithoutReconnect)
             ServerStream stream(std::move(socket));
             accept_feed(stream);
             stream.write(asio::buffer(std::string("not-json")));
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] {
             asio::io_context context;
@@ -545,7 +443,7 @@ TEST_F(BinanceGatewayLoopback, CallbackSystemErrorPropagatesWithoutReconnect)
             ServerStream stream(std::move(socket));
             accept_feed(stream);
             stream.write(asio::buffer(std::string(first_quote)));
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] {
             asio::io_context context;
@@ -578,7 +476,7 @@ TEST_F(BinanceGatewayLoopback, UpgradeRefusalFailsWithoutReconnect)
     WithPeer(
         [](tcp::socket socket) {
             deny_upgrade(socket);
-            expect_peer_closed(socket);
+            drain_until_peer_closed(socket);
         },
         [&] {
             asio::io_context context;
@@ -613,7 +511,7 @@ TEST_F(BinanceGatewayLoopback, StopFromDisconnectedCallbackOverridesFatalError)
     WithPeer(
         [](tcp::socket socket) {
             deny_upgrade(socket);
-            expect_peer_closed(socket);
+            drain_until_peer_closed(socket);
         },
         [&] {
             asio::io_context context;
@@ -702,7 +600,7 @@ TEST_F(BinanceGatewayLoopback, RejectsBinaryMarketData)
             accept_feed(stream);
             stream.binary(true);
             stream.write(asio::buffer(std::string(first_quote)));
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] {
             asio::io_context context;

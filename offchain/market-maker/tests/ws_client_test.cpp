@@ -1,4 +1,7 @@
 #include "network/ws_client.hpp"
+#include "support/io.hpp"
+#include "support/loopback.hpp"
+#include "support/network.hpp"
 
 #include <gtest/gtest.h>
 
@@ -6,21 +9,18 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/post.hpp>
-#include <boost/asio/read.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
 
 #include <array>
-#include <cerrno>
 #include <chrono>
 #include <exception>
 #include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -29,53 +29,20 @@ namespace beast = boost::beast;
 namespace http = beast::http;
 namespace websocket = beast::websocket;
 using asio::ip::tcp;
+using market_maker::network::Endpoint;
 using market_maker::network::WsClient;
 using market_maker::network::WsClientOptions;
-using market_maker::network::WsEndpoint;
 using market_maker::network::WsMessage;
 using namespace std::chrono_literals;
 
 namespace {
 
-void run_operation(asio::io_context& context, asio::awaitable<void> operation)
-{
-    std::exception_ptr failure;
-    bool completed = false;
-    context.restart();
-    asio::co_spawn(context, std::move(operation), [&](std::exception_ptr error) {
-        completed = true;
-        failure = error;
-        // An open WebSocket may retain an idle timer between operations.
-        context.stop();
-    });
-    context.run();
-    EXPECT_TRUE(completed) << "Client completion handler was not called";
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
-}
+namespace support = market_maker::test_support;
+using support::expect_peer_closed;
+using support::ping_and_expect_pong;
+using support::run_operation;
 
-template <typename T> T run_operation(asio::io_context& context, asio::awaitable<T> operation)
-{
-    std::exception_ptr failure;
-    std::optional<T> result;
-    context.restart();
-    asio::co_spawn(context, std::move(operation), [&](std::exception_ptr error, T value) {
-        failure = error;
-        result = std::move(value);
-        context.stop();
-    });
-    context.run();
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
-    if (!result) {
-        throw std::logic_error("Client completion handler was not called");
-    }
-    return std::move(result.value());
-}
-
-void connect_client(WsEndpoint endpoint)
+void connect_client(Endpoint endpoint)
 {
     asio::io_context context;
     WsClient client(std::move(endpoint));
@@ -91,32 +58,6 @@ void expect_error(const std::function<void()>& operation, beast::error_code expe
     } catch (const boost::system::system_error& error) {
         EXPECT_EQ(error.code(), expected);
     }
-}
-
-void expect_peer_closed(tcp::socket& socket)
-{
-    char byte = 0;
-    beast::error_code error;
-    socket.read_some(asio::buffer(&byte, 1), error);
-    EXPECT_TRUE(error == asio::error::eof || error == asio::error::connection_reset)
-        << "Client did not close TCP: " << error.message();
-}
-
-void ping_and_expect_pong(websocket::stream<tcp::socket>& stream)
-{
-    stream.ping(websocket::ping_data("probe"));
-    // A pong confirms that the client's WebSocket read operation is active.
-    std::array<unsigned char, 2> header{};
-    asio::read(stream.next_layer(), asio::buffer(header));
-    EXPECT_EQ(header[0], 0x8a);
-    EXPECT_EQ(header[1], 0x85);
-    std::array<unsigned char, 9> payload{};
-    asio::read(stream.next_layer(), asio::buffer(payload));
-    std::string pong;
-    for (std::size_t i = 0; i < 5; ++i) {
-        pong.push_back(static_cast<char>(payload[4 + i] ^ payload[i % 4]));
-    }
-    EXPECT_EQ(pong, "probe");
 }
 
 asio::awaitable<void> close_and_reject_early_reconnect(WsClient& client)
@@ -157,70 +98,12 @@ TEST(WsClientValidation, RequiresConnectionBeforeSendingOrReceiving)
     EXPECT_FALSE(client.is_connected());
 }
 
-class WsClientLoopback : public testing::Test {
+class WsClientLoopback : public support::LoopbackTest {
 protected:
-    void SetUp() override
-    {
-        beast::error_code error;
-        try {
-            acceptor_.open(tcp::v4());
-            acceptor_.bind({asio::ip::address_v4::loopback(), 0});
-            acceptor_.listen(asio::socket_base::max_listen_connections);
-        } catch (const boost::system::system_error& failure) {
-            error = failure.code();
-        }
-        if (error.value() == EPERM || error.value() == EACCES) {
-            GTEST_SKIP() << "Loopback sockets unavailable: " << error.message();
-        }
-        ASSERT_FALSE(error) << error.message();
-        port_ = std::to_string(acceptor_.local_endpoint().port());
-    }
-
-    WsEndpoint endpoint() const
+    Endpoint endpoint() const
     {
         return {"127.0.0.1", port_, "/feed?pair=ETHUSD", false};
     }
-
-    void WithServer(const std::function<void()>& server_action,
-                    const std::function<void()>& client_action)
-    {
-        std::exception_ptr server_failure;
-        std::thread server([&] {
-            try {
-                server_action();
-            } catch (...) {
-                server_failure = std::current_exception();
-            }
-        });
-        std::exception_ptr client_failure;
-        try {
-            client_action();
-        } catch (...) {
-            client_failure = std::current_exception();
-        }
-        // CTest's per-case timeout bounds blocked I/O when the client is broken.
-        server.join();
-        EXPECT_NO_THROW({
-            if (server_failure) {
-                std::rethrow_exception(server_failure);
-            }
-        });
-        EXPECT_NO_THROW({
-            if (client_failure) {
-                std::rethrow_exception(client_failure);
-            }
-        });
-    }
-
-    void WithPeer(const std::function<void(tcp::socket)>& server_action,
-                  const std::function<void()>& client_action)
-    {
-        WithServer([&] { server_action(acceptor_.accept()); }, client_action);
-    }
-
-    asio::io_context server_context_;
-    tcp::acceptor acceptor_{server_context_};
-    std::string port_;
 };
 
 TEST_F(WsClientLoopback, ConnectsBeforeReadingAndReturnsCompleteMessages)

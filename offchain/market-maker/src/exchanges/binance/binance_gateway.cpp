@@ -29,7 +29,7 @@ using gateways::detail::transport_failure;
 
 } // namespace
 
-BinanceGateway::BinanceGateway(network::WsEndpoint endpoint, EventHandler on_event,
+BinanceGateway::BinanceGateway(network::Endpoint endpoint, EventHandler on_event,
                                BinanceGatewayOptions options)
     : options_(options), on_event_(std::move(on_event)),
       ws_(std::move(endpoint), options_.ws_options)

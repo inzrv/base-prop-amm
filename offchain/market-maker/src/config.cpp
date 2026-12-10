@@ -2,7 +2,8 @@
 
 #include "evm/encoding.hpp"
 #include "gateways/reconnect.hpp"
-#include "network/detail/connection.hpp"
+#include "network/endpoint.hpp"
+#include "logging/logging.hpp"
 
 #include <boost/json.hpp>
 
@@ -160,26 +161,24 @@ logging::Options logging_options(const json::value& value, const std::filesystem
     return options;
 }
 
-template <typename Endpoint>
-void validate_endpoint(const Endpoint& endpoint, const std::filesystem::path& path,
+void validate_endpoint(const network::Endpoint& endpoint, const std::filesystem::path& path,
                        std::string_view parent, std::string_view protocol)
 {
     // Validate host and target separately to attribute an error to its exact field.
     try {
-        network::detail::validate_endpoint(endpoint.host, endpoint.port, "/", protocol);
+        network::validate_endpoint({endpoint.host, endpoint.port, "/", endpoint.tls}, protocol);
     } catch (const std::invalid_argument& error) {
         fail(path, field_path(parent, "host"), error.what());
     }
     try {
-        network::detail::validate_endpoint(endpoint.host, endpoint.port, endpoint.target, protocol);
+        network::validate_endpoint(endpoint, protocol);
     } catch (const std::invalid_argument& error) {
         fail(path, field_path(parent, "target"), error.what());
     }
 }
 
-template <typename Endpoint>
-Endpoint read_endpoint(const json::object& settings, const std::filesystem::path& path,
-                       std::string_view parent)
+network::Endpoint read_endpoint(const json::object& settings, const std::filesystem::path& path,
+                                std::string_view parent)
 {
     return {
         .host = text_field(settings, "host", path, parent),
@@ -254,14 +253,14 @@ ApplicationOptions load(const std::filesystem::path& path)
                                         base_reconnect_path, {"initial_delay_ms", "max_delay_ms"});
 
     ApplicationOptions options{
-        .binance_endpoint = read_endpoint<network::WsEndpoint>(websocket, path, ws_path),
+        .binance_endpoint = read_endpoint(websocket, path, ws_path),
         .binance_options =
             {
                 .ws_options = read_ws_options(websocket, path, ws_path),
                 .reconnect = read_reconnect_options(reconnect, path, reconnect_path),
             },
-        .base_endpoint = read_endpoint<network::HttpEndpoint>(http, path, http_path),
-        .base_ws_endpoint = read_endpoint<network::WsEndpoint>(base_websocket, path, base_ws_path),
+        .base_endpoint = read_endpoint(http, path, http_path),
+        .base_ws_endpoint = read_endpoint(base_websocket, path, base_ws_path),
         .base_options =
             {
                 .http_options =

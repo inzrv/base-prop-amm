@@ -49,7 +49,7 @@ const json::value& field(const json::object& object, const char* name)
 
 } // namespace
 
-BaseGateway::BaseGateway(network::HttpEndpoint http_endpoint, network::WsEndpoint ws_endpoint,
+BaseGateway::BaseGateway(network::Endpoint http_endpoint, network::Endpoint ws_endpoint,
                          EventHandler on_event, BaseGatewayOptions options)
     : options_(options), on_event_(std::move(on_event)),
       http_(std::move(http_endpoint), options_.http_options),

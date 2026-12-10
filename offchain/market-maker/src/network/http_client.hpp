@@ -1,5 +1,8 @@
 #pragma once
 
+#include "endpoint.hpp"
+#include "options.hpp"
+
 #include <utility>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -12,26 +15,10 @@
 #include <boost/beast/http/verb.hpp>
 #include <boost/beast/ssl/ssl_stream.hpp>
 
-#include <chrono>
-#include <cstddef>
 #include <optional>
 #include <string>
 
 namespace market_maker::network {
-
-struct HttpEndpoint {
-    std::string host;
-    std::string port;
-    std::string target;
-    bool tls = true;
-};
-
-struct HttpClientOptions {
-    // TCP/TLS connection phases; DNS resolution remains cancelable by close().
-    std::chrono::milliseconds connect_timeout{30000};
-    std::chrono::milliseconds request_timeout{30000};
-    std::size_t max_response_body_size = std::size_t{1024} * 1024;
-};
 
 struct HttpRequest {
     boost::beast::http::verb method = boost::beast::http::verb::post;
@@ -47,7 +34,7 @@ struct HttpResponse {
 
 class HttpClient {
 public:
-    explicit HttpClient(HttpEndpoint endpoint, HttpClientOptions options = {});
+    explicit HttpClient(Endpoint endpoint, HttpClientOptions options = {});
 
     HttpClient(const HttpClient&) = delete;
     HttpClient& operator=(const HttpClient&) = delete;
@@ -110,7 +97,7 @@ private:
     boost::asio::awaitable<HttpResponse>
     exchange(Stream& stream, boost::beast::http::request<boost::beast::http::string_body> message);
 
-    HttpEndpoint endpoint_;
+    Endpoint endpoint_;
     HttpClientOptions options_;
     State state_;
     std::optional<Tcp::resolver> resolver_;

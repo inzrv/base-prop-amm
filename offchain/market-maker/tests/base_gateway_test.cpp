@@ -1,6 +1,9 @@
 #include "chains/base/base_gateway.hpp"
 #include "gateways/events.hpp"
 #include "chains/base/rpc_error.hpp"
+#include "support/io.hpp"
+#include "support/loopback.hpp"
+#include "support/network.hpp"
 
 #include <gtest/gtest.h>
 
@@ -9,18 +12,14 @@
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
-#include <boost/asio/read.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
 #include <boost/json.hpp>
 
 #include <algorithm>
-#include <array>
-#include <cerrno>
 #include <chrono>
 #include <exception>
-#include <functional>
 #include <future>
 #include <memory>
 #include <stdexcept>
@@ -42,11 +41,14 @@ using market_maker::chains::base::BaseGatewayOptions;
 using market_maker::evm::BlockHeader;
 using market_maker::gateways::ConnectionEvent;
 using market_maker::gateways::GatewayState;
-using market_maker::network::HttpEndpoint;
-using market_maker::network::WsEndpoint;
+using market_maker::network::Endpoint;
 using namespace std::chrono_literals;
 
 namespace {
+
+namespace support = market_maker::test_support;
+using support::drain_until_peer_closed;
+using support::ping_and_expect_pong;
 
 using ServerStream = websocket::stream<tcp::socket>;
 
@@ -78,21 +80,7 @@ BaseGatewayOptions test_options()
 
 void run_gateway(asio::io_context& context, BaseGateway& gateway)
 {
-    std::exception_ptr failure;
-    bool completed = false;
-    context.restart();
-    asio::co_spawn(context, gateway.run(), [&](std::exception_ptr error) {
-        failure = error;
-        completed = true;
-    });
-    // Drain cancelled subscription timers as well as the gateway coroutine.
-    context.run();
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
-    if (!completed) {
-        throw std::logic_error("Gateway completion handler was not called");
-    }
+    support::run_until_idle(context, gateway.run());
 }
 
 void accept_subscription(ServerStream& stream)
@@ -110,39 +98,9 @@ void accept_subscription(ServerStream& stream)
         json::parse(R"({"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]})"));
 }
 
-void expect_peer_closed(tcp::socket& socket)
-{
-    std::array<char, 1024> bytes{};
-    beast::error_code error;
-    while (!error) {
-        socket.read_some(asio::buffer(bytes), error);
-    }
-    EXPECT_TRUE(error == asio::error::eof || error == asio::error::connection_reset)
-        << error.message();
-}
-
-void ping_and_expect_pong(ServerStream& stream)
-{
-    stream.ping(websocket::ping_data("probe"));
-    // A pong proves that subscription/message callbacks finished and receive resumed.
-    std::array<unsigned char, 2> header{};
-    asio::read(stream.next_layer(), asio::buffer(header));
-    ASSERT_EQ(header[0], 0x8a);
-    ASSERT_EQ(header[1], 0x85);
-    std::array<unsigned char, 9> payload{};
-    asio::read(stream.next_layer(), asio::buffer(payload));
-    std::string pong;
-    for (std::size_t i = 0; i < 5; ++i) {
-        pong.push_back(static_cast<char>(payload[4 + i] ^ payload[i % 4]));
-    }
-    EXPECT_EQ(pong, "probe");
-}
-
 void deny_upgrade(tcp::socket& socket)
 {
-    beast::flat_buffer buffer;
-    http::request<http::string_body> request;
-    http::read(socket, buffer, request);
+    (void)support::read_request(socket);
     http::response<http::string_body> response{http::status::forbidden, 11};
     response.body() = "Block feed access denied";
     response.keep_alive(false);
@@ -159,8 +117,8 @@ void record_state(const BaseEvent& event, std::vector<GatewayState>& states)
 
 TEST(BaseGatewayValidation, RejectsInvalidOptionsAndMissingHandler)
 {
-    const HttpEndpoint http_endpoint{"127.0.0.1", "80", "/", false};
-    const WsEndpoint ws_endpoint{"127.0.0.1", "80", "/base-ws", false};
+    const Endpoint http_endpoint{"127.0.0.1", "80", "/", false};
+    const Endpoint ws_endpoint{"127.0.0.1", "80", "/base-ws", false};
     const auto handler = [](BaseEvent) {};
     EXPECT_THROW(BaseGateway(http_endpoint, ws_endpoint, {}), std::invalid_argument);
     for (const auto delay : {0ms, -1ms}) {
@@ -184,76 +142,18 @@ TEST(BaseGatewayValidation, RejectsInvalidOptionsAndMissingHandler)
     EXPECT_FALSE(gateway.is_running());
 }
 
-class BaseGatewayLoopback : public testing::Test {
+class BaseGatewayLoopback : public support::LoopbackTest {
 protected:
-    void SetUp() override
-    {
-        beast::error_code error;
-        try {
-            acceptor_.open(tcp::v4());
-            acceptor_.bind({asio::ip::address_v4::loopback(), 0});
-            acceptor_.listen(asio::socket_base::max_listen_connections);
-        } catch (const boost::system::system_error& failure) {
-            error = failure.code();
-        }
-        if (error.value() == EPERM || error.value() == EACCES) {
-            GTEST_SKIP() << "Loopback sockets unavailable: " << error.message();
-        }
-        ASSERT_FALSE(error) << error.message();
-        port_ = std::to_string(acceptor_.local_endpoint().port());
-    }
-
-    WsEndpoint ws_endpoint() const
+    Endpoint ws_endpoint() const
     {
         return {"127.0.0.1", port_, "/base-ws", false};
     }
 
-    HttpEndpoint http_endpoint() const
+    Endpoint http_endpoint() const
     {
         // run() must not open the HTTP transport until an explicit connect().
         return {"127.0.0.1", "1", "/", false};
     }
-
-    void WithServer(const std::function<void()>& server_action,
-                    const std::function<void()>& client_action)
-    {
-        std::exception_ptr server_failure;
-        std::thread server([&] {
-            try {
-                server_action();
-            } catch (...) {
-                server_failure = std::current_exception();
-            }
-        });
-        std::exception_ptr client_failure;
-        try {
-            client_action();
-        } catch (...) {
-            client_failure = std::current_exception();
-        }
-        // CTest's per-case timeout bounds blocked I/O on regressions.
-        server.join();
-        EXPECT_NO_THROW({
-            if (server_failure) {
-                std::rethrow_exception(server_failure);
-            }
-        });
-        EXPECT_NO_THROW({
-            if (client_failure) {
-                std::rethrow_exception(client_failure);
-            }
-        });
-    }
-
-    void WithPeer(const std::function<void(tcp::socket)>& server_action,
-                  const std::function<void()>& client_action)
-    {
-        WithServer([&] { server_action(acceptor_.accept()); }, client_action);
-    }
-
-    asio::io_context server_context_;
-    tcp::acceptor acceptor_{server_context_};
-    std::string port_;
 };
 
 TEST_F(BaseGatewayLoopback, SubscribesAndDeliversOwningHeadersOnTheRunThread)
@@ -272,7 +172,7 @@ TEST_F(BaseGatewayLoopback, SubscribesAndDeliversOwningHeadersOnTheRunThread)
             stream.write(asio::buffer(notification("first-subscription", "0x64", 'c')));
             stream.write(asio::buffer(notification("first-subscription", "0x63", 'd')));
             stream.write(asio::buffer(notification("first-subscription", "0x69", 'e')));
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] {
             asio::io_context context;
@@ -334,7 +234,7 @@ TEST_P(BaseGatewayReconnect, ReconnectsAndUsesTheNewSubscriptionId)
             accept_subscription(stream);
             stream.write(asio::buffer(acknowledgement("second-subscription")));
             stream.write(asio::buffer(notification("second-subscription", "0x66", 'c')));
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] {
             asio::io_context context;
@@ -397,7 +297,7 @@ TEST_P(BaseGatewayStop, StopCancelsPendingOperationsAndDrainsTimers)
                 http::read(socket, buffer, request);
                 EXPECT_TRUE(websocket::is_upgrade(request));
                 asio::post(context, [&] { gateway.stop(); });
-                expect_peer_closed(socket);
+                drain_until_peer_closed(socket);
                 return;
             }
             ServerStream stream(std::move(socket));
@@ -410,7 +310,7 @@ TEST_P(BaseGatewayStop, StopCancelsPendingOperationsAndDrainsTimers)
                 stream.close(websocket::close_code::normal);
             } else {
                 asio::post(context, [&] { gateway.stop(); });
-                expect_peer_closed(stream.next_layer());
+                drain_until_peer_closed(stream.next_layer());
             }
         },
         [&] { run_gateway(context, gateway); });
@@ -466,7 +366,7 @@ TEST_F(BaseGatewayLoopback, SubscriptionAcknowledgementHasAnIndependentDeadline)
         [](tcp::socket socket) {
             ServerStream stream(std::move(socket));
             accept_subscription(stream);
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] { run_gateway(context, gateway); });
     ASSERT_EQ(failures.size(), 1u);
@@ -487,7 +387,7 @@ TEST_F(BaseGatewayLoopback, ExternalCancellationDrainsSubscriptionTimerBeforeDes
             ServerStream stream(std::move(socket));
             accept_subscription(stream);
             asio::post(context, [&] { cancellation.emit(asio::cancellation_type::terminal); });
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] {
             asio::co_spawn(
@@ -530,7 +430,7 @@ TEST_F(BaseGatewayLoopback, StopFromConnectedCallbackAllowsExplicitRestart)
                 ServerStream stream(acceptor_.accept());
                 accept_subscription(stream);
                 stream.write(asio::buffer(acknowledgement()));
-                expect_peer_closed(stream.next_layer());
+                drain_until_peer_closed(stream.next_layer());
             }
         },
         [&] {
@@ -576,7 +476,7 @@ TEST_F(BaseGatewayLoopback, ConcurrentRunIsRejectedWithoutDisruptingActiveRun)
             });
             duplicate_completion.get();
             stream.write(asio::buffer(notification()));
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] { run_gateway(context, gateway); });
     ASSERT_TRUE(duplicate_failure);
@@ -610,7 +510,7 @@ TEST_P(BaseGatewayProtocolFailure, FailsWithoutReconnecting)
             }
             stream.binary(invalid.binary);
             stream.write(asio::buffer(invalid.payload));
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] {
             asio::io_context context;
@@ -684,7 +584,7 @@ TEST_F(BaseGatewayLoopback, SubscriptionRpcErrorPreservesCodeAndDataWithoutRecon
             const std::string response =
                 R"({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Subscriptions disabled","data":{"reason":"disabled"}}})";
             stream.write(asio::buffer(response));
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] {
             try {
@@ -779,7 +679,7 @@ TEST_F(BaseGatewayLoopback, CallbackSystemErrorPropagatesWithoutReconnect)
             accept_subscription(stream);
             stream.write(asio::buffer(acknowledgement()));
             stream.write(asio::buffer(notification()));
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] {
             asio::io_context context;
@@ -813,7 +713,7 @@ TEST_F(BaseGatewayLoopback, UpgradeRefusalFailsWithoutReconnect)
     WithPeer(
         [](tcp::socket socket) {
             deny_upgrade(socket);
-            expect_peer_closed(socket);
+            drain_until_peer_closed(socket);
         },
         [&] {
             asio::io_context context;
@@ -848,7 +748,7 @@ TEST_F(BaseGatewayLoopback, StopFromDisconnectedCallbackOverridesFatalError)
     WithPeer(
         [](tcp::socket socket) {
             deny_upgrade(socket);
-            expect_peer_closed(socket);
+            drain_until_peer_closed(socket);
         },
         [&] {
             asio::io_context context;
@@ -886,7 +786,7 @@ TEST_F(BaseGatewayLoopback, StopClosesHttpWhileWebSocketIsIdle)
     BaseGateway gateway(
         {"127.0.0.1", port_, "/", false}, ws_endpoint(),
         [](BaseEvent) { ADD_FAILURE() << "HTTP connect started the block feed"; }, test_options());
-    WithPeer([](tcp::socket socket) { expect_peer_closed(socket); },
+    WithPeer([](tcp::socket socket) { drain_until_peer_closed(socket); },
              [&] {
                  asio::co_spawn(context, connect_and_stop_http(gateway),
                                 [&](std::exception_ptr error) {
@@ -903,13 +803,7 @@ TEST_F(BaseGatewayLoopback, StopClosesHttpWhileWebSocketIsIdle)
 
 void run_rpc(asio::io_context& context, asio::awaitable<void> operation)
 {
-    std::exception_ptr failure;
-    asio::co_spawn(context, std::move(operation),
-                   [&](std::exception_ptr error) { failure = error; });
-    context.run();
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
+    support::run_until_idle(context, std::move(operation));
 }
 
 TEST_F(BaseGatewayLoopback, RpcMethodsReuseConnectionAndValidateParameters)
@@ -972,7 +866,7 @@ TEST_F(BaseGatewayLoopback, RpcMethodsReuseConnectionAndValidateParameters)
                 response.prepare_payload();
                 http::write(socket, response);
             }
-            expect_peer_closed(socket);
+            drain_until_peer_closed(socket);
         },
         [&] {
             auto operation = [&]() -> asio::awaitable<void> {
@@ -1018,7 +912,7 @@ TEST_P(BaseRpcInvalidResponse, RejectsInvalidResponseWithoutRetry)
             response.body() = GetParam();
             response.prepare_payload();
             http::write(socket, response);
-            expect_peer_closed(socket);
+            drain_until_peer_closed(socket);
         },
         [&] {
             auto operation = [&]() -> asio::awaitable<void> {
@@ -1060,7 +954,7 @@ TEST_F(BaseGatewayLoopback, RpcErrorPreservesCodeAndData)
                 R"({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rejected","data":"0xdead"}})";
             response.prepare_payload();
             http::write(socket, response);
-            expect_peer_closed(socket);
+            drain_until_peer_closed(socket);
         },
         [&] {
             auto operation = [&]() -> asio::awaitable<void> {
@@ -1095,7 +989,7 @@ TEST_P(BaseRpcCancellation, CancelsOutstandingRpcWithoutRetry)
             if (GetParam()) {
                 asio::post(context, [&] { gateway.stop(); });
             }
-            expect_peer_closed(socket);
+            drain_until_peer_closed(socket);
         },
         [&] {
             auto operation = [&]() -> asio::awaitable<void> {

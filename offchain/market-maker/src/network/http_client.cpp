@@ -24,9 +24,9 @@ namespace beast = boost::beast;
 namespace http = beast::http;
 namespace ssl = asio::ssl;
 
-void validate(const HttpEndpoint& endpoint, const HttpClientOptions& options)
+void validate(const Endpoint& endpoint, const HttpClientOptions& options)
 {
-    detail::validate_endpoint(endpoint.host, endpoint.port, endpoint.target, "HTTP");
+    validate_endpoint(endpoint, "HTTP");
     if (options.connect_timeout.count() <= 0 || options.request_timeout.count() <= 0 ||
         options.max_response_body_size == 0) {
         throw std::invalid_argument("HTTP timeouts and response body limit must be positive");
@@ -122,7 +122,7 @@ bool HttpClient::State::has_pending_operation() const noexcept
     return phase_ == Phase::connecting || phase_ == Phase::requesting || phase_ == Phase::closing;
 }
 
-HttpClient::HttpClient(HttpEndpoint endpoint, HttpClientOptions options)
+HttpClient::HttpClient(Endpoint endpoint, HttpClientOptions options)
     : endpoint_(std::move(endpoint)), options_(options)
 {
 }

@@ -1,4 +1,6 @@
 #include "application.hpp"
+#include "support/loopback.hpp"
+#include "support/network.hpp"
 
 #include <gtest/gtest.h>
 
@@ -7,18 +9,14 @@
 #include <spdlog/sinks/ostream_sink.h>
 
 #include <boost/asio/post.hpp>
-#include <boost/asio/read.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
 #include <boost/json.hpp>
 
-#include <array>
-#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
-#include <exception>
 #include <functional>
 #include <future>
 #include <memory>
@@ -40,6 +38,11 @@ using market_maker::ApplicationOptions;
 using namespace std::chrono_literals;
 
 namespace {
+
+namespace support = market_maker::test_support;
+using support::drain_until_peer_closed;
+using support::ping_and_expect_pong;
+using support::read_request;
 
 using ServerStream = websocket::stream<tcp::socket>;
 
@@ -101,14 +104,6 @@ ApplicationOptions test_options(const std::string& port)
     return options;
 }
 
-http::request<http::string_body> read_request(tcp::socket& socket)
-{
-    beast::flat_buffer buffer;
-    http::request<http::string_body> request;
-    http::read(socket, buffer, request);
-    return request;
-}
-
 void accept_feed(ServerStream& stream)
 {
     const auto request = read_request(stream.next_layer());
@@ -144,34 +139,6 @@ std::string block_message(const std::string& number, char hash, char parent)
            std::string(64, parent) + R"(","timestamp":"0x64"}}})";
 }
 
-void expect_peer_closed(tcp::socket& socket)
-{
-    std::array<char, 1024> bytes{};
-    beast::error_code error;
-    while (!error) {
-        socket.read_some(asio::buffer(bytes), error);
-    }
-    EXPECT_TRUE(error == asio::error::eof || error == asio::error::connection_reset)
-        << error.message();
-}
-
-void ping_and_expect_pong(ServerStream& stream)
-{
-    stream.ping(websocket::ping_data("probe"));
-    // A pong after a quote proves that its callback returned and the next read started.
-    std::array<unsigned char, 2> header{};
-    asio::read(stream.next_layer(), asio::buffer(header));
-    ASSERT_EQ(header[0], 0x8a);
-    ASSERT_EQ(header[1], 0x85);
-    std::array<unsigned char, 9> payload{};
-    asio::read(stream.next_layer(), asio::buffer(payload));
-    std::string pong;
-    for (std::size_t i = 0; i < 5; ++i) {
-        pong.push_back(static_cast<char>(payload[4 + i] ^ payload[i % 4]));
-    }
-    EXPECT_EQ(pong, "probe");
-}
-
 TEST(ApplicationLifecycle, StopBeforeRunPreventsStartupAndRunIsOneShot)
 {
     std::ostringstream logs;
@@ -188,27 +155,15 @@ TEST(ApplicationLifecycle, StopBeforeRunPreventsStartupAndRunIsOneShot)
     EXPECT_THROW(application.run(), std::logic_error);
 }
 
-class ApplicationLoopback : public testing::Test {
+class ApplicationLoopback : public support::LoopbackTest {
 protected:
     void SetUp() override
     {
-        beast::error_code error;
-        try {
-            acceptor_.open(tcp::v4());
-            acceptor_.bind({asio::ip::address_v4::loopback(), 0});
-            acceptor_.listen(asio::socket_base::max_listen_connections);
-            base_acceptor_.open(tcp::v4());
-            base_acceptor_.bind({asio::ip::address_v4::loopback(), 0});
-            base_acceptor_.listen(asio::socket_base::max_listen_connections);
-        } catch (const boost::system::system_error& failure) {
-            error = failure.code();
+        LoopbackTest::SetUp();
+        if (IsSkipped() || HasFatalFailure()) {
+            return;
         }
-        if (error.value() == EPERM || error.value() == EACCES) {
-            GTEST_SKIP() << "Loopback sockets unavailable: " << error.message();
-        }
-        ASSERT_FALSE(error) << error.message();
-        port_ = std::to_string(acceptor_.local_endpoint().port());
-        base_port_ = std::to_string(base_acceptor_.local_endpoint().port());
+        OpenListener(base_acceptor_, base_port_);
     }
 
     ApplicationOptions options() const
@@ -216,43 +171,6 @@ protected:
         auto result = test_options(port_);
         result.base_ws_endpoint.port = base_port_;
         return result;
-    }
-
-    void WithServer(const std::function<void()>& server_action,
-                    const std::function<void()>& client_action)
-    {
-        std::exception_ptr server_failure;
-        std::thread server([&] {
-            try {
-                server_action();
-            } catch (...) {
-                server_failure = std::current_exception();
-            }
-        });
-        std::exception_ptr client_failure;
-        try {
-            client_action();
-        } catch (...) {
-            client_failure = std::current_exception();
-        }
-        // CTest's per-case timeout bounds blocked I/O on regressions.
-        server.join();
-        EXPECT_NO_THROW({
-            if (server_failure) {
-                std::rethrow_exception(server_failure);
-            }
-        });
-        EXPECT_NO_THROW({
-            if (client_failure) {
-                std::rethrow_exception(client_failure);
-            }
-        });
-    }
-
-    void WithPeer(const std::function<void(tcp::socket)>& server_action,
-                  const std::function<void()>& client_action)
-    {
-        WithServer([&] { server_action(acceptor_.accept()); }, client_action);
     }
 
     void WithFeeds(const std::function<void(ServerStream&, ServerStream&)>& server_action,
@@ -269,10 +187,7 @@ protected:
             client_action);
     }
 
-    asio::io_context server_context_;
-    tcp::acceptor acceptor_{server_context_};
     tcp::acceptor base_acceptor_{server_context_};
-    std::string port_;
     std::string base_port_;
 };
 
@@ -301,7 +216,7 @@ TEST_F(ApplicationLoopback, StoresQuoteOnRunThreadAndClearsItOnStop)
                 }
                 application.stop();
             });
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
     EXPECT_TRUE(inspected);
@@ -343,8 +258,8 @@ TEST_F(ApplicationLoopback, PublicationUsesLatestQuoteWhenBlockArrives)
             binance.write(asio::buffer(boost::json::serialize(next_quote)));
             ping_and_expect_pong(binance);
             application.stop();
-            expect_peer_closed(binance.next_layer());
-            expect_peer_closed(base.next_layer());
+            drain_until_peer_closed(binance.next_layer());
+            drain_until_peer_closed(base.next_layer());
         },
         [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
     EXPECT_TRUE(observed);
@@ -380,8 +295,8 @@ TEST_F(ApplicationLoopback, PublicationSkipsBlockWithoutQuote)
             base.write(asio::buffer(block_message("0x64", 'a', '9')));
             await_publication(processing, application);
             application.stop();
-            expect_peer_closed(binance.next_layer());
-            expect_peer_closed(base.next_layer());
+            drain_until_peer_closed(binance.next_layer());
+            drain_until_peer_closed(base.next_layer());
         },
         [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
     EXPECT_TRUE(observed);
@@ -436,8 +351,8 @@ TEST_F(ApplicationLoopback, PublicationIgnoresExactDuplicateAndProcessesReplacem
             base.write(asio::buffer(block_message("0x64", 'b', '9')));
             await_publication(replacement, application);
             application.stop();
-            expect_peer_closed(binance.next_layer());
-            expect_peer_closed(base.next_layer());
+            drain_until_peer_closed(binance.next_layer());
+            drain_until_peer_closed(base.next_layer());
         },
         [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
     EXPECT_EQ(original_steps, 1u);
@@ -474,7 +389,7 @@ TEST_F(ApplicationLoopback, InvalidatesQuoteBeforeReconnecting)
                 invalidated = !application.latest_quote().has_value();
                 application.stop();
             });
-            expect_peer_closed(socket);
+            drain_until_peer_closed(socket);
         },
         [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
     EXPECT_TRUE(invalidated);
@@ -501,7 +416,7 @@ TEST_F(ApplicationLoopback, FatalGatewayErrorClearsQuoteAndReturnsFailure)
             });
             inspection.get();
             stream.write(asio::buffer(std::string("not-json")));
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] { EXPECT_EQ(application.run(), EXIT_FAILURE); });
     EXPECT_TRUE(retained);
@@ -522,7 +437,7 @@ TEST_F(ApplicationLoopback, StopCancelsPendingWebSocketHandshake)
             EXPECT_TRUE(websocket::is_upgrade(read_request(socket)));
             // Stop from the server thread while the upgrade response is outstanding.
             application.stop();
-            expect_peer_closed(socket);
+            drain_until_peer_closed(socket);
         },
         [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
     EXPECT_FALSE(application.latest_quote().has_value());
@@ -542,7 +457,7 @@ TEST_F(ApplicationLoopback, HandlerFailureCancelsPendingReadAndReturnsFailure)
             ping_and_expect_pong(stream);
             asio::post(application.executor(),
                        [] { throw std::runtime_error("Price processing failed"); });
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] { EXPECT_EQ(application.run(), EXIT_FAILURE); });
     EXPECT_FALSE(application.latest_quote().has_value());
@@ -561,7 +476,7 @@ TEST_F(ApplicationLoopback, SigintCancelsPendingWebSocketRead)
             stream.write(asio::buffer(std::string(quote_message)));
             ping_and_expect_pong(stream);
             EXPECT_EQ(std::raise(SIGINT), 0);
-            expect_peer_closed(stream.next_layer());
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
     EXPECT_FALSE(application.latest_quote().has_value());
@@ -598,8 +513,8 @@ TEST_F(ApplicationLoopback, StoresBlockAndQuoteOnRunThreadAndClearsBothOnStop)
                 }
                 application.stop();
             });
-            expect_peer_closed(binance.next_layer());
-            expect_peer_closed(base.next_layer());
+            drain_until_peer_closed(binance.next_layer());
+            drain_until_peer_closed(base.next_layer());
         },
         [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
     EXPECT_TRUE(inspected);
@@ -621,8 +536,8 @@ TEST_F(ApplicationLoopback, BaseProtocolFailureCancelsBinanceAndClearsBothFeeds)
             base.write(asio::buffer(block_message("0x64", 'a', '9')));
             ping_and_expect_pong(base);
             base.write(asio::buffer(std::string("not-json")));
-            expect_peer_closed(base.next_layer());
-            expect_peer_closed(binance.next_layer());
+            drain_until_peer_closed(base.next_layer());
+            drain_until_peer_closed(binance.next_layer());
         },
         [&] { EXPECT_EQ(application.run(), EXIT_FAILURE); });
     EXPECT_FALSE(application.latest_quote().has_value());
@@ -641,8 +556,8 @@ TEST_F(ApplicationLoopback, BinanceProtocolFailureCancelsBaseAndClearsBothFeeds)
             base.write(asio::buffer(block_message("0x64", 'a', '9')));
             ping_and_expect_pong(base);
             binance.write(asio::buffer(std::string("not-json")));
-            expect_peer_closed(binance.next_layer());
-            expect_peer_closed(base.next_layer());
+            drain_until_peer_closed(binance.next_layer());
+            drain_until_peer_closed(base.next_layer());
         },
         [&] { EXPECT_EQ(application.run(), EXIT_FAILURE); });
     EXPECT_FALSE(application.latest_block().has_value());
@@ -662,8 +577,8 @@ TEST_F(ApplicationLoopback, StopCancelsPendingBaseSubscriptionAndBinanceRead)
             ServerStream base(base_acceptor_.accept());
             accept_base_feed(base, false);
             application.stop();
-            expect_peer_closed(base.next_layer());
-            expect_peer_closed(binance.next_layer());
+            drain_until_peer_closed(base.next_layer());
+            drain_until_peer_closed(binance.next_layer());
         },
         [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
     EXPECT_FALSE(application.latest_block().has_value());
@@ -694,8 +609,8 @@ TEST_F(ApplicationLoopback, DeliversGapAndReorgHeadersWithDiscontinuityWarnings)
                 }
                 application.stop();
             });
-            expect_peer_closed(base.next_layer());
-            expect_peer_closed(binance.next_layer());
+            drain_until_peer_closed(base.next_layer());
+            drain_until_peer_closed(binance.next_layer());
         },
         [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
     EXPECT_TRUE(inspected);
@@ -738,8 +653,8 @@ TEST_F(ApplicationLoopback, InvalidatesBlockBeforeResubscribing)
                 invalidated = !application.latest_block().has_value();
                 application.stop();
             });
-            expect_peer_closed(base.next_layer());
-            expect_peer_closed(binance.next_layer());
+            drain_until_peer_closed(base.next_layer());
+            drain_until_peer_closed(binance.next_layer());
         },
         [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
     EXPECT_TRUE(invalidated);

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gateways/reconnect.hpp"
+#include "options.hpp"
 #include "events.hpp"
 #include "rpc_error.hpp"
 #include "network/http_client.hpp"
@@ -10,7 +10,6 @@
 #include <boost/json/value.hpp>
 #include <boost/json/array.hpp>
 
-#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -18,18 +17,11 @@
 
 namespace market_maker::chains::base {
 
-struct BaseGatewayOptions {
-    network::HttpClientOptions http_options;
-    network::WsClientOptions ws_options;
-    gateways::ReconnectOptions reconnect;
-    std::chrono::milliseconds subscribe_timeout{30000};
-};
-
 class BaseGateway {
 public:
     using EventHandler = std::function<void(BaseEvent)>;
 
-    BaseGateway(network::HttpEndpoint http_endpoint, network::WsEndpoint ws_endpoint,
+    BaseGateway(network::Endpoint http_endpoint, network::Endpoint ws_endpoint,
                 EventHandler on_event, BaseGatewayOptions options = {});
 
     BaseGateway(const BaseGateway&) = delete;

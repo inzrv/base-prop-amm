@@ -1,9 +1,11 @@
 #include "network/http_client.hpp"
 #include "network/ws_client.hpp"
+#include "support/io.hpp"
+#include "support/loopback.hpp"
+#include "support/network.hpp"
 
 #include <gtest/gtest.h>
 
-#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/read.hpp>
@@ -21,14 +23,12 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
-#include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -38,16 +38,19 @@ namespace http = beast::http;
 namespace ssl = asio::ssl;
 namespace websocket = beast::websocket;
 using asio::ip::tcp;
+using market_maker::network::Endpoint;
 using market_maker::network::HttpClient;
 using market_maker::network::HttpClientOptions;
-using market_maker::network::HttpEndpoint;
 using market_maker::network::HttpRequest;
 using market_maker::network::WsClient;
 using market_maker::network::WsClientOptions;
-using market_maker::network::WsEndpoint;
 using namespace std::chrono_literals;
 
 namespace {
+
+namespace support = market_maker::test_support;
+using support::drain_until_peer_closed;
+using support::run_operation;
 
 std::string fixture_path(const char* name)
 {
@@ -83,47 +86,6 @@ private:
     std::optional<std::string> previous_;
 };
 
-void run_operation(asio::io_context& context, asio::awaitable<void> operation)
-{
-    std::exception_ptr failure;
-    bool completed = false;
-    context.restart();
-    asio::co_spawn(context, std::move(operation), [&](std::exception_ptr error) {
-        completed = true;
-        failure = error;
-        // WebSocket timers may keep the context alive between operations.
-        context.stop();
-    });
-    context.run();
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
-    if (!completed) {
-        throw std::logic_error("Client completion handler was not called");
-    }
-}
-
-template <typename Result>
-Result run_operation(asio::io_context& context, asio::awaitable<Result> operation)
-{
-    std::exception_ptr failure;
-    std::optional<Result> result;
-    context.restart();
-    asio::co_spawn(context, std::move(operation), [&](std::exception_ptr error, Result value) {
-        failure = error;
-        result = std::move(value);
-        context.stop();
-    });
-    context.run();
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
-    if (!result) {
-        throw std::logic_error("Client completion handler was not called");
-    }
-    return std::move(*result);
-}
-
 beast::error_code operation_error(const std::function<void()>& operation)
 {
     try {
@@ -133,17 +95,6 @@ beast::error_code operation_error(const std::function<void()>& operation)
         return error.code();
     }
     return {};
-}
-
-void expect_peer_closed(tcp::socket& socket)
-{
-    std::array<char, 1024> bytes{};
-    beast::error_code error;
-    while (!error) {
-        socket.read_some(asio::buffer(bytes), error);
-    }
-    EXPECT_TRUE(error == asio::error::eof || error == asio::error::connection_reset)
-        << error.message();
 }
 
 void read_client_hello(tcp::socket& socket)
@@ -173,16 +124,14 @@ struct HttpProtocol {
         HttpClientOptions options;
         options.connect_timeout = timeout;
         options.request_timeout = 2s;
-        return std::make_unique<HttpClient>(HttpEndpoint{"127.0.0.1", port, "/", true}, options);
+        return std::make_unique<HttpClient>(Endpoint{"127.0.0.1", port, "/", true}, options);
     }
 
     static void serve(tcp::socket socket, ssl::context& context, bool truncate)
     {
         ssl::stream<tcp::socket> stream(std::move(socket), context);
         stream.handshake(ssl::stream_base::server);
-        beast::flat_buffer buffer;
-        http::request<http::string_body> request;
-        http::read(stream, buffer, request);
+        const auto request = support::read_request(stream);
         EXPECT_EQ(request.body(), "request");
         if (truncate) {
             const std::string partial = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\npart";
@@ -194,7 +143,7 @@ struct HttpProtocol {
         response.body() = "response";
         response.prepare_payload();
         http::write(stream, response);
-        expect_peer_closed(stream.next_layer());
+        drain_until_peer_closed(stream.next_layer());
     }
 
     static void exchange(HttpClient& client, asio::io_context& context)
@@ -214,7 +163,7 @@ struct WsProtocol {
         WsClientOptions options;
         options.connect_timeout = timeout;
         options.idle_timeout = 2s;
-        return std::make_unique<WsClient>(WsEndpoint{"127.0.0.1", port, "/", true}, options);
+        return std::make_unique<WsClient>(Endpoint{"127.0.0.1", port, "/", true}, options);
     }
 
     static void serve(tcp::socket socket, ssl::context& context, bool truncate)
@@ -234,7 +183,7 @@ struct WsProtocol {
         }
         stream.binary(true);
         stream.write(asio::buffer(std::string("response")));
-        expect_peer_closed(stream.next_layer().next_layer());
+        drain_until_peer_closed(stream.next_layer().next_layer());
     }
 
     static void exchange(WsClient& client, asio::io_context& context)
@@ -250,58 +199,18 @@ struct WsProtocol {
     }
 };
 
-template <typename Protocol> class TlsClientLoopback : public testing::Test {
+template <typename Protocol> class TlsClientLoopback : public support::LoopbackTest {
 protected:
     void SetUp() override
     {
-        beast::error_code error;
-        try {
-            acceptor_.open(tcp::v4());
-            acceptor_.bind({asio::ip::address_v4::loopback(), 0});
-            acceptor_.listen(asio::socket_base::max_listen_connections);
-        } catch (const boost::system::system_error& failure) {
-            error = failure.code();
+        LoopbackTest::SetUp();
+        if (IsSkipped() || HasFatalFailure()) {
+            return;
         }
-        if (error.value() == EPERM || error.value() == EACCES) {
-            GTEST_SKIP() << "Loopback sockets unavailable: " << error.message();
-        }
-        ASSERT_FALSE(error) << error.message();
-        port_ = std::to_string(acceptor_.local_endpoint().port());
         // GTest runs tests serially; CTest discovery gives each case its own process.
         trust_.emplace("SSL_CERT_FILE", fixture_path("ca.pem"));
         tls_context_.use_certificate_chain_file(fixture_path("server.pem"));
         tls_context_.use_private_key_file(fixture_path("server-key.pem"), ssl::context::pem);
-    }
-
-    void WithPeer(const std::function<void(tcp::socket)>& server_action,
-                  const std::function<void()>& client_action)
-    {
-        std::exception_ptr server_failure;
-        std::thread server([&] {
-            try {
-                server_action(acceptor_.accept());
-            } catch (...) {
-                server_failure = std::current_exception();
-            }
-        });
-        std::exception_ptr client_failure;
-        try {
-            client_action();
-        } catch (...) {
-            client_failure = std::current_exception();
-        }
-        // CTest's per-case timeout bounds blocked I/O on regressions.
-        server.join();
-        EXPECT_NO_THROW({
-            if (server_failure) {
-                std::rethrow_exception(server_failure);
-            }
-        });
-        EXPECT_NO_THROW({
-            if (client_failure) {
-                std::rethrow_exception(client_failure);
-            }
-        });
     }
 
     void ExpectCertificateRejected()
@@ -324,11 +233,8 @@ protected:
             });
     }
 
-    asio::io_context server_context_;
-    tcp::acceptor acceptor_{server_context_};
     ssl::context tls_context_{ssl::context::tls_server};
     std::optional<ScopedEnvironment> trust_;
-    std::string port_;
 };
 
 using Protocols = testing::Types<HttpProtocol, WsProtocol>;
@@ -366,7 +272,7 @@ TYPED_TEST(TlsClientLoopback, TimesOutDuringTlsHandshake)
     this->WithPeer(
         [&](tcp::socket socket) {
             read_client_hello(socket);
-            expect_peer_closed(socket);
+            drain_until_peer_closed(socket);
         },
         [&] {
             asio::io_context context;
@@ -385,7 +291,7 @@ TYPED_TEST(TlsClientLoopback, CancelsTlsHandshakeAndAllowsReconnect)
         [&](tcp::socket socket) {
             read_client_hello(socket);
             asio::post(context, [&] { client->close(); });
-            expect_peer_closed(socket);
+            drain_until_peer_closed(socket);
         },
         [&] {
             const auto error = operation_error([&] { run_operation(context, client->connect()); });

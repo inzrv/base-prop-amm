@@ -1,5 +1,7 @@
 #pragma once
 
+#include "application_options.hpp"
+
 #include "chains/base/base_gateway.hpp"
 #include "evm/types.hpp"
 #include "exchanges/binance/binance_gateway.hpp"
@@ -16,16 +18,6 @@
 #include <optional>
 
 namespace market_maker {
-
-struct ApplicationOptions {
-    network::WsEndpoint binance_endpoint;
-    exchanges::binance::BinanceGatewayOptions binance_options;
-    network::HttpEndpoint base_endpoint;
-    network::WsEndpoint base_ws_endpoint;
-    chains::base::BaseGatewayOptions base_options;
-    logging::Options logging;
-    std::optional<evm::Address> base_account_address = std::nullopt;
-};
 
 class Application {
 public:

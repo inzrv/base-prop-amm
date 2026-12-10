@@ -23,9 +23,9 @@ namespace beast = boost::beast;
 namespace ssl = asio::ssl;
 namespace websocket = beast::websocket;
 
-void validate(const WsEndpoint& endpoint, const WsClientOptions& options)
+void validate(const Endpoint& endpoint, const WsClientOptions& options)
 {
-    detail::validate_endpoint(endpoint.host, endpoint.port, endpoint.target, "WebSocket");
+    validate_endpoint(endpoint, "WebSocket");
     if (options.connect_timeout.count() <= 0 || options.idle_timeout.count() <= 0 ||
         options.max_message_size == 0) {
         throw std::invalid_argument("WebSocket timeouts and message limit must be positive");
@@ -103,7 +103,7 @@ bool WsClient::State::is_closed() const noexcept
     return phase_ == Phase::disconnected || phase_ == Phase::closing;
 }
 
-WsClient::WsClient(WsEndpoint endpoint, WsClientOptions options)
+WsClient::WsClient(Endpoint endpoint, WsClientOptions options)
     : endpoint_(std::move(endpoint)), options_(options)
 {
 }

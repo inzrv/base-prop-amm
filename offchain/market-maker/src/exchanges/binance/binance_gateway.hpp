@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gateways/reconnect.hpp"
+#include "options.hpp"
 #include "market_data/events.hpp"
 #include "network/ws_client.hpp"
 
@@ -11,17 +11,12 @@
 
 namespace market_maker::exchanges::binance {
 
-struct BinanceGatewayOptions {
-    network::WsClientOptions ws_options;
-    gateways::ReconnectOptions reconnect;
-};
-
 class BinanceGateway {
 public:
     using EventHandler = std::function<void(market_data::MarketDataEvent)>;
 
     // The endpoint selects a raw bookTicker stream through its /ws/... target.
-    BinanceGateway(network::WsEndpoint endpoint, EventHandler on_event,
+    BinanceGateway(network::Endpoint endpoint, EventHandler on_event,
                    BinanceGatewayOptions options = {});
 
     BinanceGateway(const BinanceGateway&) = delete;

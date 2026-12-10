@@ -1,5 +1,8 @@
 #pragma once
 
+#include "endpoint.hpp"
+#include "options.hpp"
+
 #include <utility>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -10,27 +13,10 @@
 #include <boost/beast/websocket/stream.hpp>
 
 #include <bitset>
-#include <chrono>
-#include <cstddef>
 #include <optional>
 #include <string>
 
 namespace market_maker::network {
-
-struct WsEndpoint {
-    std::string host;
-    std::string port;
-    std::string target;
-    bool tls = true;
-};
-
-struct WsClientOptions {
-    // The connect timeout applies to TCP, TLS, and WebSocket handshakes.
-    std::chrono::milliseconds connect_timeout{30000};
-    // WebSocket idle detection and ping/pong processing require receive().
-    std::chrono::milliseconds idle_timeout{60000};
-    std::size_t max_message_size = std::size_t{1024} * 1024;
-};
 
 struct WsMessage {
     std::string payload;
@@ -39,7 +25,7 @@ struct WsMessage {
 
 class WsClient {
 public:
-    explicit WsClient(WsEndpoint endpoint, WsClientOptions options = {});
+    explicit WsClient(Endpoint endpoint, WsClientOptions options = {});
 
     WsClient(const WsClient&) = delete;
     WsClient& operator=(const WsClient&) = delete;
@@ -96,7 +82,7 @@ private:
     boost::asio::awaitable<void> handshake(Stream& stream,
                                            const Tcp::resolver::results_type& addresses);
 
-    WsEndpoint endpoint_;
+    Endpoint endpoint_;
     WsClientOptions options_;
     State state_;
     boost::beast::websocket::close_reason close_reason_;

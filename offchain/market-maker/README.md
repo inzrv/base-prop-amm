@@ -35,6 +35,7 @@ Formatting violations fail the build; `clang-tidy` warnings are nonfatal.
 ## Tests
 
 Tests use GoogleTest and local HTTP/WebSocket servers, including TLS.
+Shared server and coroutine helpers live in [`tests/support`](tests/support/README.md).
 
 ```sh
 ctest --test-dir build/market-maker --output-on-failure
