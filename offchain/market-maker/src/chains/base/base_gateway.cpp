@@ -1,14 +1,13 @@
 #include "base_gateway.hpp"
 #include "detail/messages.hpp"
+#include "gateways/detail/ws_failure.hpp"
 #include "evm/encoding.hpp"
 
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/error.hpp>
 #include <boost/asio/redirect_error.hpp>
-#include <boost/asio/ssl/error.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
-#include <boost/beast/websocket/error.hpp>
 #include <boost/system/system_error.hpp>
 #include <boost/json.hpp>
 
@@ -21,49 +20,13 @@ namespace market_maker::chains::base {
 namespace {
 
 namespace asio = boost::asio;
+using gateways::ConnectionEvent;
+using gateways::GatewayState;
 
-struct Disconnection {
-    ConnectionEvent event{GatewayState::disconnected, {}, {}};
-    std::exception_ptr fatal_error;
-};
-
-Disconnection transport_failure(const boost::system::system_error& error)
-{
-    Disconnection result;
-    result.event.error = error.code();
-    result.event.message = error.what();
-    if (error.code() == asio::error::operation_aborted ||
-        error.code() == boost::beast::websocket::error::upgrade_declined ||
-        error.code() == boost::beast::websocket::error::message_too_big ||
-        error.code().category() == asio::error::get_ssl_category()) {
-        result.fatal_error = std::current_exception();
-    }
-    return result;
-}
-
-Disconnection protocol_failure(const std::runtime_error& error)
-{
-    Disconnection result;
-    result.event.error = boost::system::errc::make_error_code(boost::system::errc::protocol_error);
-    result.event.message = error.what();
-    result.fatal_error = std::current_exception();
-    return result;
-}
-
-Disconnection peer_closed(const network::WsClient& client)
-{
-    const auto reason = client.close_reason();
-    Disconnection result;
-    result.event.message = "WebSocket peer closed: " + std::to_string(reason.code) + ' ' +
-                           std::string(reason.reason.data(), reason.reason.size());
-    return result;
-}
-
-std::chrono::milliseconds next_delay(std::chrono::milliseconds current,
-                                     std::chrono::milliseconds maximum)
-{
-    return current >= maximum - current ? maximum : current * 2;
-}
+using gateways::detail::Disconnection;
+using gateways::detail::peer_closed;
+using gateways::detail::protocol_failure;
+using gateways::detail::transport_failure;
 
 namespace json = boost::json;
 
@@ -95,11 +58,9 @@ BaseGateway::BaseGateway(network::HttpEndpoint http_endpoint, network::WsEndpoin
     if (!on_event_) {
         throw std::invalid_argument("Base gateway event handler must be set");
     }
-    if (options_.reconnect_delay.count() <= 0 ||
-        options_.max_reconnect_delay < options_.reconnect_delay ||
-        options_.subscribe_timeout.count() <= 0) {
-        throw std::invalid_argument("Base reconnect delays must be positive and ordered, and "
-                                    "subscription timeout positive");
+    gateways::validate_reconnect_options(options_.reconnect);
+    if (options_.subscribe_timeout.count() <= 0) {
+        throw std::invalid_argument("Base subscription timeout must be positive");
     }
 }
 
@@ -181,7 +142,7 @@ asio::awaitable<void> BaseGateway::run() &
     state_ = State::running;
     try {
         auto& retry_timer = retry_timer_.emplace(co_await asio::this_coro::executor);
-        auto delay = options_.reconnect_delay;
+        auto delay = options_.reconnect.initial_delay;
         while (state_ == State::running) {
             emit_state(GatewayState::connecting);
             if (state_ == State::stopping) {
@@ -195,13 +156,13 @@ asio::awaitable<void> BaseGateway::run() &
                 if (state_ == State::running) {
                     subscription = co_await subscribe();
                     if (!subscription) {
-                        disconnected = peer_closed(ws_);
+                        disconnected = peer_closed(ws_.close_reason());
                     }
                 }
             } catch (const boost::system::system_error& error) {
-                disconnected = transport_failure(error);
+                disconnected = transport_failure(error, std::current_exception());
             } catch (const std::runtime_error& error) {
-                disconnected = protocol_failure(error);
+                disconnected = protocol_failure(error, std::current_exception());
             }
             if (state_ == State::stopping) {
                 break;
@@ -217,14 +178,14 @@ asio::awaitable<void> BaseGateway::run() &
                     try {
                         message = co_await ws_.receive();
                     } catch (const boost::system::system_error& error) {
-                        disconnected = transport_failure(error);
+                        disconnected = transport_failure(error, std::current_exception());
                         break;
                     }
                     if (state_ == State::stopping) {
                         break;
                     }
                     if (!message) {
-                        disconnected = peer_closed(ws_);
+                        disconnected = peer_closed(ws_.close_reason());
                         break;
                     }
                     evm::BlockHeader header;
@@ -234,12 +195,12 @@ asio::awaitable<void> BaseGateway::run() &
                         }
                         header = detail::parse_block_notification(message->payload, *subscription);
                     } catch (const std::runtime_error& error) {
-                        disconnected = protocol_failure(error);
+                        disconnected = protocol_failure(error, std::current_exception());
                         break;
                     }
                     // Callback exceptions must not be retried as transport failures.
                     on_event_(std::move(header));
-                    delay = options_.reconnect_delay;
+                    delay = options_.reconnect.initial_delay;
                 }
             }
 
@@ -267,7 +228,7 @@ asio::awaitable<void> BaseGateway::run() &
             if (error) {
                 throw boost::system::system_error(error);
             }
-            delay = next_delay(delay, options_.max_reconnect_delay);
+            delay = gateways::next_delay(delay, options_.reconnect.max_delay);
         }
         emit_state(GatewayState::stopped);
     } catch (...) {

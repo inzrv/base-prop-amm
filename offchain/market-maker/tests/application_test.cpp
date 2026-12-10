@@ -91,13 +91,13 @@ ApplicationOptions test_options(const std::string& port)
     options.base_ws_endpoint = {"127.0.0.1", port, "/", false};
     options.binance_options.ws_options.connect_timeout = 2s;
     options.binance_options.ws_options.idle_timeout = 2s;
-    options.binance_options.reconnect_delay = 1ms;
-    options.binance_options.max_reconnect_delay = 4ms;
+    options.binance_options.reconnect.initial_delay = 1ms;
+    options.binance_options.reconnect.max_delay = 4ms;
     options.base_options.ws_options.connect_timeout = 2s;
     options.base_options.ws_options.idle_timeout = 2s;
     options.base_options.subscribe_timeout = 2s;
-    options.base_options.reconnect_delay = 1ms;
-    options.base_options.max_reconnect_delay = 4ms;
+    options.base_options.reconnect.initial_delay = 1ms;
+    options.base_options.reconnect.max_delay = 4ms;
     return options;
 }
 

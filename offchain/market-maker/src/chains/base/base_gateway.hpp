@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gateways/reconnect.hpp"
 #include "events.hpp"
 #include "rpc_error.hpp"
 #include "network/http_client.hpp"
@@ -20,8 +21,7 @@ namespace market_maker::chains::base {
 struct BaseGatewayOptions {
     network::HttpClientOptions http_options;
     network::WsClientOptions ws_options;
-    std::chrono::milliseconds reconnect_delay{1000};
-    std::chrono::milliseconds max_reconnect_delay{30000};
+    gateways::ReconnectOptions reconnect;
     std::chrono::milliseconds subscribe_timeout{30000};
 };
 
@@ -84,7 +84,7 @@ private:
     enum class State { idle, running, stopping };
 
     boost::asio::awaitable<std::optional<std::string>> subscribe();
-    void emit_state(GatewayState state);
+    void emit_state(gateways::GatewayState state);
     void reset();
 
     BaseGatewayOptions options_;

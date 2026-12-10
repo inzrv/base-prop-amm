@@ -159,8 +159,8 @@ TEST_F(ConfigFile, LoadsEveryFieldWithoutReplacingCustomValuesWithDefaults)
     EXPECT_EQ(options.binance_options.ws_options.connect_timeout, 1500ms);
     EXPECT_EQ(options.binance_options.ws_options.idle_timeout, 2700ms);
     EXPECT_EQ(options.binance_options.ws_options.max_message_size, 131071u);
-    EXPECT_EQ(options.binance_options.reconnect_delay, 25ms);
-    EXPECT_EQ(options.binance_options.max_reconnect_delay, 85ms);
+    EXPECT_EQ(options.binance_options.reconnect.initial_delay, 25ms);
+    EXPECT_EQ(options.binance_options.reconnect.max_delay, 85ms);
     EXPECT_EQ(options.base_endpoint.host, "127.0.0.2");
     EXPECT_EQ(options.base_endpoint.port, "18545");
     EXPECT_EQ(options.base_endpoint.target, "/custom-rpc");
@@ -176,8 +176,8 @@ TEST_F(ConfigFile, LoadsEveryFieldWithoutReplacingCustomValuesWithDefaults)
     EXPECT_EQ(options.base_options.ws_options.idle_timeout, 3800ms);
     EXPECT_EQ(options.base_options.ws_options.max_message_size, 524287u);
     EXPECT_EQ(options.base_options.subscribe_timeout, 2200ms);
-    EXPECT_EQ(options.base_options.reconnect_delay, 35ms);
-    EXPECT_EQ(options.base_options.max_reconnect_delay, 95ms);
+    EXPECT_EQ(options.base_options.reconnect.initial_delay, 35ms);
+    EXPECT_EQ(options.base_options.reconnect.max_delay, 95ms);
     EXPECT_EQ(options.logging.level, spdlog::level::debug);
     EXPECT_FALSE(options.logging.console);
     EXPECT_EQ(options.logging.file, std::optional<fs::path>{"logs/custom.log"});
@@ -380,8 +380,8 @@ TEST_F(ConfigFile, AcceptsInclusiveNumericBounds)
     EXPECT_EQ(minimum.binance_options.ws_options.connect_timeout, 1ms);
     EXPECT_EQ(minimum.binance_options.ws_options.idle_timeout, 1ms);
     EXPECT_EQ(minimum.binance_options.ws_options.max_message_size, 1u);
-    EXPECT_EQ(minimum.binance_options.reconnect_delay, 1ms);
-    EXPECT_EQ(minimum.binance_options.max_reconnect_delay, 1ms);
+    EXPECT_EQ(minimum.binance_options.reconnect.initial_delay, 1ms);
+    EXPECT_EQ(minimum.binance_options.reconnect.max_delay, 1ms);
     EXPECT_EQ(minimum.base_endpoint.port, "1");
     EXPECT_EQ(minimum.base_options.http_options.connect_timeout, 1ms);
     EXPECT_EQ(minimum.base_options.http_options.request_timeout, 1ms);
@@ -391,8 +391,8 @@ TEST_F(ConfigFile, AcceptsInclusiveNumericBounds)
     EXPECT_EQ(minimum.base_options.ws_options.idle_timeout, 1ms);
     EXPECT_EQ(minimum.base_options.ws_options.max_message_size, 1u);
     EXPECT_EQ(minimum.base_options.subscribe_timeout, 1ms);
-    EXPECT_EQ(minimum.base_options.reconnect_delay, 1ms);
-    EXPECT_EQ(minimum.base_options.max_reconnect_delay, 1ms);
+    EXPECT_EQ(minimum.base_options.reconnect.initial_delay, 1ms);
+    EXPECT_EQ(minimum.base_options.reconnect.max_delay, 1ms);
     EXPECT_EQ(minimum.logging.max_file_size_bytes, 1u);
     EXPECT_EQ(minimum.logging.max_files, 1u);
 
@@ -418,8 +418,8 @@ TEST_F(ConfigFile, AcceptsInclusiveNumericBounds)
     EXPECT_EQ(maximum.binance_options.ws_options.idle_timeout, 24h);
     EXPECT_EQ(maximum.binance_options.ws_options.max_message_size,
               std::numeric_limits<std::size_t>::max());
-    EXPECT_EQ(maximum.binance_options.reconnect_delay, 24h);
-    EXPECT_EQ(maximum.binance_options.max_reconnect_delay, 24h);
+    EXPECT_EQ(maximum.binance_options.reconnect.initial_delay, 24h);
+    EXPECT_EQ(maximum.binance_options.reconnect.max_delay, 24h);
     EXPECT_EQ(maximum.base_endpoint.port, "65535");
     EXPECT_EQ(maximum.base_options.http_options.connect_timeout, 24h);
     EXPECT_EQ(maximum.base_options.http_options.request_timeout, 24h);
@@ -431,8 +431,8 @@ TEST_F(ConfigFile, AcceptsInclusiveNumericBounds)
     EXPECT_EQ(maximum.base_options.ws_options.max_message_size,
               std::numeric_limits<std::size_t>::max());
     EXPECT_EQ(maximum.base_options.subscribe_timeout, 24h);
-    EXPECT_EQ(maximum.base_options.reconnect_delay, 24h);
-    EXPECT_EQ(maximum.base_options.max_reconnect_delay, 24h);
+    EXPECT_EQ(maximum.base_options.reconnect.initial_delay, 24h);
+    EXPECT_EQ(maximum.base_options.reconnect.max_delay, 24h);
     EXPECT_EQ(maximum.logging.max_file_size_bytes, std::numeric_limits<std::size_t>::max());
     EXPECT_EQ(maximum.logging.max_files, 200000u);
 }

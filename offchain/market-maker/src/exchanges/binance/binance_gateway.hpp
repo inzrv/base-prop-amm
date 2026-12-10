@@ -1,11 +1,11 @@
 #pragma once
 
+#include "gateways/reconnect.hpp"
 #include "market_data/events.hpp"
 #include "network/ws_client.hpp"
 
 #include <boost/asio/steady_timer.hpp>
 
-#include <chrono>
 #include <functional>
 #include <optional>
 
@@ -13,8 +13,7 @@ namespace market_maker::exchanges::binance {
 
 struct BinanceGatewayOptions {
     network::WsClientOptions ws_options;
-    std::chrono::milliseconds reconnect_delay{1000};
-    std::chrono::milliseconds max_reconnect_delay{30000};
+    gateways::ReconnectOptions reconnect;
 };
 
 class BinanceGateway {
@@ -46,7 +45,7 @@ public:
 private:
     enum class State { idle, running, stopping };
 
-    void emit_state(market_data::GatewayState state);
+    void emit_state(gateways::GatewayState state);
     void reset();
 
     BinanceGatewayOptions options_;

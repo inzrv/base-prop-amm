@@ -1,4 +1,5 @@
 #include "chains/base/base_gateway.hpp"
+#include "gateways/events.hpp"
 #include "chains/base/rpc_error.hpp"
 
 #include <gtest/gtest.h>
@@ -38,9 +39,9 @@ using asio::ip::tcp;
 using market_maker::chains::base::BaseEvent;
 using market_maker::chains::base::BaseGateway;
 using market_maker::chains::base::BaseGatewayOptions;
-using market_maker::chains::base::ConnectionEvent;
-using market_maker::chains::base::GatewayState;
 using market_maker::evm::BlockHeader;
+using market_maker::gateways::ConnectionEvent;
+using market_maker::gateways::GatewayState;
 using market_maker::network::HttpEndpoint;
 using market_maker::network::WsEndpoint;
 using namespace std::chrono_literals;
@@ -70,8 +71,8 @@ BaseGatewayOptions test_options()
     options.ws_options.connect_timeout = 2s;
     options.ws_options.idle_timeout = 2s;
     options.subscribe_timeout = 2s;
-    options.reconnect_delay = 1ms;
-    options.max_reconnect_delay = 4ms;
+    options.reconnect.initial_delay = 1ms;
+    options.reconnect.max_delay = 4ms;
     return options;
 }
 
@@ -164,7 +165,7 @@ TEST(BaseGatewayValidation, RejectsInvalidOptionsAndMissingHandler)
     EXPECT_THROW(BaseGateway(http_endpoint, ws_endpoint, {}), std::invalid_argument);
     for (const auto delay : {0ms, -1ms}) {
         auto options = test_options();
-        options.reconnect_delay = delay;
+        options.reconnect.initial_delay = delay;
         EXPECT_THROW(BaseGateway(http_endpoint, ws_endpoint, handler, options),
                      std::invalid_argument);
         options = test_options();
@@ -173,7 +174,7 @@ TEST(BaseGatewayValidation, RejectsInvalidOptionsAndMissingHandler)
                      std::invalid_argument);
     }
     auto options = test_options();
-    options.max_reconnect_delay = 0ms;
+    options.reconnect.max_delay = 0ms;
     EXPECT_THROW(BaseGateway(http_endpoint, ws_endpoint, handler, options), std::invalid_argument);
     BaseGateway gateway(http_endpoint, ws_endpoint, handler, test_options());
     EXPECT_FALSE(gateway.is_running());
@@ -376,8 +377,8 @@ TEST_P(BaseGatewayStop, StopCancelsPendingOperationsAndDrainsTimers)
     std::vector<GatewayState> states;
     auto options = test_options();
     options.subscribe_timeout = 1min;
-    options.reconnect_delay = 1min;
-    options.max_reconnect_delay = 1min;
+    options.reconnect.initial_delay = 1min;
+    options.reconnect.max_delay = 1min;
     BaseGateway gateway(
         http_endpoint(), ws_endpoint(),
         [&](BaseEvent event) {

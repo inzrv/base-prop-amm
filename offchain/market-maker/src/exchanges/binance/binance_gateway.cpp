@@ -1,12 +1,11 @@
 #include "binance_gateway.hpp"
 #include "detail/messages.hpp"
+#include "gateways/detail/ws_failure.hpp"
 
 #include <boost/asio/error.hpp>
 #include <boost/asio/redirect_error.hpp>
-#include <boost/asio/ssl/error.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
-#include <boost/beast/websocket/error.hpp>
 #include <boost/system/system_error.hpp>
 
 #include <exception>
@@ -19,35 +18,14 @@ namespace market_maker::exchanges::binance {
 namespace {
 
 namespace asio = boost::asio;
-using market_data::ConnectionEvent;
-using market_data::GatewayState;
+using gateways::ConnectionEvent;
+using gateways::GatewayState;
 using market_data::QuoteUpdate;
 
-struct Disconnection {
-    ConnectionEvent event{GatewayState::disconnected, {}, {}};
-    std::exception_ptr fatal_error;
-};
-
-Disconnection transport_failure(const boost::system::system_error& error)
-{
-    Disconnection result;
-    result.event.error = error.code();
-    result.event.message = error.what();
-    if (error.code() == asio::error::operation_aborted ||
-        error.code() == boost::beast::websocket::error::upgrade_declined ||
-        error.code() == boost::beast::websocket::error::message_too_big ||
-        error.code().category() == asio::error::get_ssl_category()) {
-        result.fatal_error = std::current_exception();
-    }
-    return result;
-}
-
-std::chrono::milliseconds next_delay(std::chrono::milliseconds current,
-                                     std::chrono::milliseconds maximum)
-{
-    // Saturate without overflowing the duration representation.
-    return current >= maximum - current ? maximum : current * 2;
-}
+using gateways::detail::Disconnection;
+using gateways::detail::peer_closed;
+using gateways::detail::protocol_failure;
+using gateways::detail::transport_failure;
 
 } // namespace
 
@@ -59,10 +37,7 @@ BinanceGateway::BinanceGateway(network::WsEndpoint endpoint, EventHandler on_eve
     if (!on_event_) {
         throw std::invalid_argument("Binance gateway event handler must be set");
     }
-    if (options_.reconnect_delay.count() <= 0 ||
-        options_.max_reconnect_delay < options_.reconnect_delay) {
-        throw std::invalid_argument("Binance reconnect delays must be positive and ordered");
-    }
+    gateways::validate_reconnect_options(options_.reconnect);
 }
 
 void BinanceGateway::emit_state(GatewayState state)
@@ -102,7 +77,7 @@ asio::awaitable<void> BinanceGateway::run() &
     state_ = State::running;
     try {
         auto& retry_timer = retry_timer_.emplace(co_await asio::this_coro::executor);
-        auto delay = options_.reconnect_delay;
+        auto delay = options_.reconnect.initial_delay;
         while (state_ == State::running) {
             emit_state(GatewayState::connecting);
             if (state_ == State::stopping) {
@@ -113,7 +88,7 @@ asio::awaitable<void> BinanceGateway::run() &
             try {
                 co_await ws_.connect();
             } catch (const boost::system::system_error& error) {
-                disconnected = transport_failure(error);
+                disconnected = transport_failure(error, std::current_exception());
             }
             if (state_ == State::stopping) {
                 break;
@@ -126,18 +101,14 @@ asio::awaitable<void> BinanceGateway::run() &
                     try {
                         message = co_await ws_.receive();
                     } catch (const boost::system::system_error& error) {
-                        disconnected = transport_failure(error);
+                        disconnected = transport_failure(error, std::current_exception());
                         break;
                     }
                     if (state_ == State::stopping) {
                         break;
                     }
                     if (!message) {
-                        const auto reason = ws_.close_reason();
-                        disconnected.emplace();
-                        disconnected->event.message =
-                            "WebSocket peer closed: " + std::to_string(reason.code) + ' ' +
-                            std::string(reason.reason.data(), reason.reason.size());
+                        disconnected = peer_closed(ws_.close_reason());
                         break;
                     }
                     detail::ParsedMessage parsed;
@@ -147,11 +118,7 @@ asio::awaitable<void> BinanceGateway::run() &
                         }
                         parsed = detail::parse_message(message->payload);
                     } catch (const std::runtime_error& error) {
-                        disconnected.emplace();
-                        disconnected->event.error = boost::system::errc::make_error_code(
-                            boost::system::errc::protocol_error);
-                        disconnected->event.message = error.what();
-                        disconnected->fatal_error = std::current_exception();
+                        disconnected = protocol_failure(error, std::current_exception());
                         break;
                     }
                     if (std::holds_alternative<detail::ServerShutdown>(parsed)) {
@@ -161,7 +128,7 @@ asio::awaitable<void> BinanceGateway::run() &
                     }
                     // Callback exceptions must not be mistaken for transport failures.
                     on_event_(std::get<QuoteUpdate>(std::move(parsed)));
-                    delay = options_.reconnect_delay;
+                    delay = options_.reconnect.initial_delay;
                 }
             }
 
@@ -189,7 +156,7 @@ asio::awaitable<void> BinanceGateway::run() &
             if (error) {
                 throw boost::system::system_error(error);
             }
-            delay = next_delay(delay, options_.max_reconnect_delay);
+            delay = gateways::next_delay(delay, options_.reconnect.max_delay);
         }
         emit_state(GatewayState::stopped);
     } catch (...) {

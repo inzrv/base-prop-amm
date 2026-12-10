@@ -1,6 +1,6 @@
 #pragma once
 
-#include <boost/system/error_code.hpp>
+#include "gateways/events.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -21,16 +21,8 @@ struct QuoteUpdate {
     std::chrono::steady_clock::time_point received_at;
 };
 
-enum class GatewayState { connecting, connected, disconnected, stopped };
-
-struct ConnectionEvent {
-    // Connected describes the transport; a QuoteUpdate supplies current prices.
-    // Disconnected and stopped invalidate previously received quotes.
-    GatewayState state = GatewayState::disconnected;
-    boost::system::error_code error;
-    std::string message;
-};
-
-using MarketDataEvent = std::variant<QuoteUpdate, ConnectionEvent>;
+// Connected describes the WebSocket transport; a QuoteUpdate supplies current prices.
+// Disconnected and stopped invalidate previously received quotes.
+using MarketDataEvent = std::variant<QuoteUpdate, gateways::ConnectionEvent>;
 
 } // namespace market_maker::market_data

@@ -28,15 +28,23 @@ target_compile_features(market-maker-network PUBLIC cxx_std_20)
 target_link_libraries(market-maker-network PUBLIC
     Boost::headers OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 
+add_library(market-maker-gateways
+    src/gateways/reconnect.cpp
+    src/gateways/detail/ws_failure.cpp)
+target_include_directories(market-maker-gateways PUBLIC src)
+target_compile_features(market-maker-gateways PUBLIC cxx_std_20)
+target_link_libraries(market-maker-gateways PUBLIC Boost::headers PRIVATE OpenSSL::SSL)
+
 add_library(market-maker-binance
     src/exchanges/binance/binance_gateway.cpp
     src/exchanges/binance/detail/messages.cpp)
-target_link_libraries(market-maker-binance PUBLIC market-maker-network PRIVATE market-maker-json)
+target_link_libraries(market-maker-binance PUBLIC market-maker-network market-maker-gateways
+                                         PRIVATE market-maker-json)
 
 add_library(market-maker-base
     src/chains/base/base_gateway.cpp
     src/chains/base/detail/messages.cpp)
-target_link_libraries(market-maker-base PUBLIC market-maker-network market-maker-evm
+target_link_libraries(market-maker-base PUBLIC market-maker-network market-maker-evm market-maker-gateways
                                       PRIVATE market-maker-json)
 
 add_library(market-maker-application src/application.cpp src/config.cpp)
@@ -48,7 +56,8 @@ add_executable(market-maker src/main.cpp)
 target_link_libraries(market-maker PRIVATE market-maker-application)
 
 foreach(target market-maker market-maker-network market-maker-json market-maker-binance
-               market-maker-base market-maker-logging market-maker-application market-maker-evm)
+               market-maker-base market-maker-logging market-maker-application market-maker-evm
+               market-maker-gateways)
     set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
@@ -60,6 +69,8 @@ if(BUILD_TESTING)
     find_package(GTest REQUIRED)
     add_executable(evm-encoding-test tests/evm_encoding_test.cpp)
     target_link_libraries(evm-encoding-test PRIVATE market-maker-evm)
+    add_executable(gateway-helpers-test tests/gateway_helpers_test.cpp)
+    target_link_libraries(gateway-helpers-test PRIVATE market-maker-gateways OpenSSL::SSL)
     add_executable(ws-client-test tests/ws_client_test.cpp)
     add_executable(http-client-test tests/http_client_test.cpp)
     add_executable(tls-client-test tests/tls_client_test.cpp)
@@ -88,7 +99,8 @@ if(BUILD_TESTING)
     include(GoogleTest)
     foreach(target ws-client-test http-client-test tls-client-test connection-helpers-test
                    binance-messages-test binance-gateway-test application-test config-test
-                   logging-test base-messages-test base-gateway-test evm-encoding-test)
+                   logging-test base-messages-test base-gateway-test evm-encoding-test
+                   gateway-helpers-test)
         target_link_libraries(${target} PRIVATE GTest::gtest_main)
         set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

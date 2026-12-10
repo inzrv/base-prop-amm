@@ -1,4 +1,5 @@
 #include "exchanges/binance/binance_gateway.hpp"
+#include "gateways/events.hpp"
 
 #include <gtest/gtest.h>
 
@@ -31,8 +32,8 @@ namespace websocket = beast::websocket;
 using asio::ip::tcp;
 using market_maker::exchanges::binance::BinanceGateway;
 using market_maker::exchanges::binance::BinanceGatewayOptions;
-using market_maker::market_data::ConnectionEvent;
-using market_maker::market_data::GatewayState;
+using market_maker::gateways::ConnectionEvent;
+using market_maker::gateways::GatewayState;
 using market_maker::market_data::MarketDataEvent;
 using market_maker::market_data::QuoteUpdate;
 using market_maker::network::WsEndpoint;
@@ -52,8 +53,8 @@ BinanceGatewayOptions test_options()
     BinanceGatewayOptions options;
     options.ws_options.connect_timeout = 2s;
     options.ws_options.idle_timeout = 2s;
-    options.reconnect_delay = 1ms;
-    options.max_reconnect_delay = 4ms;
+    options.reconnect.initial_delay = 1ms;
+    options.reconnect.max_delay = 4ms;
     return options;
 }
 
@@ -140,11 +141,11 @@ TEST(BinanceGatewayValidation, RejectsInvalidOptionsAndMissingHandler)
     EXPECT_THROW(BinanceGateway(endpoint, {}), std::invalid_argument);
     for (const auto delay : {0ms, -1ms}) {
         auto options = test_options();
-        options.reconnect_delay = delay;
+        options.reconnect.initial_delay = delay;
         EXPECT_THROW(BinanceGateway(endpoint, handler, options), std::invalid_argument);
     }
     auto options = test_options();
-    options.max_reconnect_delay = 0ms;
+    options.reconnect.max_delay = 0ms;
     EXPECT_THROW(BinanceGateway(endpoint, handler, options), std::invalid_argument);
 
     BinanceGateway gateway(endpoint, handler, test_options());
@@ -394,8 +395,8 @@ TEST_F(BinanceGatewayLoopback, StopCancelsBackoffWithoutReconnecting)
     std::vector<GatewayState> states;
     auto options = test_options();
     // Missing timer cancellation would exceed CTest's timeout.
-    options.reconnect_delay = 1min;
-    options.max_reconnect_delay = 1min;
+    options.reconnect.initial_delay = 1min;
+    options.reconnect.max_delay = 1min;
     BinanceGateway gateway(
         endpoint(),
         [&](MarketDataEvent event) {

@@ -1,5 +1,6 @@
 #include "application.hpp"
 #include "evm/encoding.hpp"
+#include "gateways/events.hpp"
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/error.hpp>
@@ -18,8 +19,8 @@ namespace market_maker {
 namespace {
 
 namespace asio = boost::asio;
-using market_data::ConnectionEvent;
-using market_data::GatewayState;
+using gateways::ConnectionEvent;
+using gateways::GatewayState;
 using market_data::QuoteUpdate;
 
 std::shared_ptr<spdlog::logger> require_logger(std::shared_ptr<spdlog::logger> logger)
@@ -30,19 +31,15 @@ std::shared_ptr<spdlog::logger> require_logger(std::shared_ptr<spdlog::logger> l
     return logger;
 }
 
-template <typename State> const char* state_name(State state)
+void log_connection(spdlog::logger& logger, const ConnectionEvent& connection)
 {
-    switch (state) {
-    case State::connecting:
-        return "connecting";
-    case State::connected:
-        return "connected";
-    case State::disconnected:
-        return "disconnected";
-    case State::stopped:
-        return "stopped";
+    const auto level =
+        connection.state == GatewayState::disconnected ? spdlog::level::warn : spdlog::level::info;
+    if (connection.message.empty()) {
+        logger.log(level, "{}", gateways::state_name(connection.state));
+    } else {
+        logger.log(level, "{}: {}", gateways::state_name(connection.state), connection.message);
     }
-    return "unknown";
 }
 
 } // namespace
@@ -276,13 +273,7 @@ void Application::on_market_event(market_data::MarketDataEvent event)
     if (connection.state != GatewayState::connected) {
         binance_.latest_quote.reset();
     }
-    const auto level =
-        connection.state == GatewayState::disconnected ? spdlog::level::warn : spdlog::level::info;
-    if (connection.message.empty()) {
-        binance_.logger->log(level, "{}", state_name(connection.state));
-    } else {
-        binance_.logger->log(level, "{}: {}", state_name(connection.state), connection.message);
-    }
+    log_connection(*binance_.logger, connection);
 }
 
 void Application::process_quote(QuoteUpdate quote)
@@ -300,19 +291,12 @@ void Application::on_base_event(chains::base::BaseEvent event)
         process_block(std::move(*block));
         return;
     }
-    const auto& connection = std::get<chains::base::ConnectionEvent>(event);
-    if (connection.state != chains::base::GatewayState::connected) {
+    const auto& connection = std::get<ConnectionEvent>(event);
+    if (connection.state != GatewayState::connected) {
         base_.latest_block.reset();
         publication_.next_block.reset();
     }
-    const auto level = connection.state == chains::base::GatewayState::disconnected
-                           ? spdlog::level::warn
-                           : spdlog::level::info;
-    if (connection.message.empty()) {
-        base_.logger->log(level, "{}", state_name(connection.state));
-    } else {
-        base_.logger->log(level, "{}: {}", state_name(connection.state), connection.message);
-    }
+    log_connection(*base_.logger, connection);
 }
 
 void Application::process_block(evm::BlockHeader block)

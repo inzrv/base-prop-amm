@@ -1,6 +1,7 @@
 #include "config.hpp"
 
 #include "evm/encoding.hpp"
+#include "gateways/reconnect.hpp"
 #include "network/detail/connection.hpp"
 
 #include <boost/json.hpp>
@@ -200,6 +201,23 @@ network::WsClientOptions read_ws_options(const json::object& settings,
     };
 }
 
+gateways::ReconnectOptions read_reconnect_options(const json::object& settings,
+                                                  const std::filesystem::path& path,
+                                                  std::string_view parent)
+{
+    const gateways::ReconnectOptions options{
+        .initial_delay = duration_field(settings, "initial_delay_ms", path, parent),
+        .max_delay = duration_field(settings, "max_delay_ms", path, parent),
+    };
+    try {
+        gateways::validate_reconnect_options(options);
+    } catch (const std::invalid_argument&) {
+        // Both durations are already positive; only their ordering can be invalid.
+        fail(path, field_path(parent, "max_delay_ms"), "must be at least initial_delay_ms");
+    }
+    return options;
+}
+
 } // namespace
 
 ApplicationOptions load(const std::filesystem::path& path)
@@ -240,10 +258,7 @@ ApplicationOptions load(const std::filesystem::path& path)
         .binance_options =
             {
                 .ws_options = read_ws_options(websocket, path, ws_path),
-                .reconnect_delay =
-                    duration_field(reconnect, "initial_delay_ms", path, reconnect_path),
-                .max_reconnect_delay =
-                    duration_field(reconnect, "max_delay_ms", path, reconnect_path),
+                .reconnect = read_reconnect_options(reconnect, path, reconnect_path),
             },
         .base_endpoint = read_endpoint<network::HttpEndpoint>(http, path, http_path),
         .base_ws_endpoint = read_endpoint<network::WsEndpoint>(base_websocket, path, base_ws_path),
@@ -260,10 +275,7 @@ ApplicationOptions load(const std::filesystem::path& path)
                                              std::numeric_limits<std::size_t>::max())),
                     },
                 .ws_options = read_ws_options(base_websocket, path, base_ws_path),
-                .reconnect_delay =
-                    duration_field(base_reconnect, "initial_delay_ms", path, base_reconnect_path),
-                .max_reconnect_delay =
-                    duration_field(base_reconnect, "max_delay_ms", path, base_reconnect_path),
+                .reconnect = read_reconnect_options(base_reconnect, path, base_reconnect_path),
                 .subscribe_timeout =
                     duration_field(base_websocket, "subscribe_timeout_ms", path, base_ws_path),
             },
@@ -278,12 +290,6 @@ ApplicationOptions load(const std::filesystem::path& path)
             fail(path, "base.account_address", error.what());
         }
         options.base_account_address = address;
-    }
-    if (options.binance_options.max_reconnect_delay < options.binance_options.reconnect_delay) {
-        fail(path, "binance.reconnect.max_delay_ms", "must be at least initial_delay_ms");
-    }
-    if (options.base_options.max_reconnect_delay < options.base_options.reconnect_delay) {
-        fail(path, "base.reconnect.max_delay_ms", "must be at least initial_delay_ms");
     }
     validate_endpoint(options.binance_endpoint, path, ws_path, "WebSocket");
     validate_endpoint(options.base_endpoint, path, http_path, "HTTP");
