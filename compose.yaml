@@ -19,24 +19,41 @@ services:
       - type: volume
         source: dev-build
         target: /workspace/base-prop-amm/build
+      - type: volume
+        source: anvil-build
+        target: /workspace/base-prop-amm/build/anvil
+        read_only: true
+        volume:
+          nocopy: true
 
   anvil:
-    image: ghcr.io/foundry-rs/foundry:v1.10.0@sha256:03ca6dc0accb53b6f67278b5a1c70bef984d5a2a2bcb197298c3b6f3b929c798
+    build:
+      context: .
+      dockerfile: Dockerfile.anvil
     init: true
-    entrypoint: ["sh", "/usr/local/bin/start-anvil.sh"]
+    entrypoint: ["sh", "/workspace/base-prop-amm/scripts/anvil/start.sh"]
     environment:
       BASE_RPC_URL: ${BASE_RPC_URL:-https://mainnet.base.org}
       BASE_FORK_BLOCK: ${BASE_FORK_BLOCK:-}
       BASE_HARDFORK: ${BASE_HARDFORK:-base:Denim}
     volumes:
       - type: bind
-        source: ./scripts/anvil/start.sh
-        target: /usr/local/bin/start-anvil.sh
+        source: ./scripts/anvil
+        target: /workspace/base-prop-amm/scripts/anvil
         read_only: true
+      - type: bind
+        source: ./contracts
+        target: /workspace/base-prop-amm/contracts
+        read_only: true
+      - type: volume
+        source: anvil-build
+        target: /workspace/base-prop-amm/build/anvil
     ports:
       - "127.0.0.1:${ANVIL_PORT:-8545}:8545"
     healthcheck:
-      test: ["CMD", "cast", "block-number", "--rpc-url", "http://127.0.0.1:8545"]
+      test:
+        - CMD-SHELL
+        - test -s /workspace/base-prop-amm/build/anvil/price-feed.json && cast block-number --rpc-url http://127.0.0.1:8545 --rpc-timeout 3
       interval: 5s
       timeout: 5s
       retries: 12
@@ -45,3 +62,4 @@ services:
 volumes:
   dev-cache:
   dev-build:
+  anvil-build:

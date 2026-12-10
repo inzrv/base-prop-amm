@@ -34,3 +34,12 @@ They use local servers:
 ```sh
 ctest --test-dir build/market-maker --output-on-failure
 ```
+
+## Contract tests
+
+[Foundry tests](../contracts/README.md#tests) check price updates, events, and publisher access.
+From the host, with the Anvil container running:
+
+```sh
+docker compose exec anvil forge test --root /workspace/base-prop-amm/contracts
+```

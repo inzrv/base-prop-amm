@@ -1,4 +1,5 @@
-# Source files are mounted at runtime; only the image definition is needed.
+# Source files are mounted at runtime; only the image definitions are needed.
 **
 !Dockerfile
+!Dockerfile.anvil
 !.dockerignore

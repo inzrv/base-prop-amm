@@ -1,7 +1,8 @@
 # Architecture
 
-The off-chain market maker uses C++20. Contract interfaces and the quote model
-are undecided.
+The off-chain market maker uses C++20. Contracts use Solidity and Foundry.
+`PriceFeed` stores a price and emits update events; the AMM interface and quote
+model are undecided.
 
 | Component | Proposed responsibility |
 | --- | --- |
@@ -14,4 +15,3 @@ are undecided.
 - Quote model, spread, inventory adjustment.
 - On-chain versus off-chain calculations; parameter delivery and freshness checks.
 - Behavior under stale prices, failed updates, or depleted inventory.
-- Contract language and toolchain; test frameworks.

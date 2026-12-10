@@ -30,11 +30,16 @@ From the repository root inside `dev`:
 
 ## Local Base fork
 
-The `anvil` service uses Foundry v1.10.0, pinned by image digest. It forks the latest
-Base mainnet block at startup through `https://mainnet.base.org`. Transactions and
+`Dockerfile.anvil` installs Foundry v1.10.0 from official Linux release archives,
+verifies their SHA-256 checksums for ARM64/AMD64, and checks all three tool versions.
+It also prepares the writable artifact directory. Anvil forks the latest Base
+mainnet block at startup through `https://mainnet.base.org`. Transactions and
 deployed contracts affect only the local fork. Restarting Anvil discards local changes.
 
 Compose runs `scripts/anvil/start.sh` inside `anvil` and supplies `BASE_RPC_URL`.
+It also compiles and deploys `PriceFeed`; health checks require successful deployment.
+The address and transaction hash are saved in `build/anvil/price-feed.json`, shared
+with `dev`. See [contracts](../contracts/README.md) for the interface and test commands.
 The `dev` container only connects to its RPC; it does not include the Anvil binary.
 
 | Client | RPC URL |
@@ -67,6 +72,7 @@ docker compose logs --tail 50 anvil
 | --- | --- |
 | `/workspace/base-prop-amm` | Host repository; edits are shared both ways |
 | `/workspace/base-prop-amm/build` | `dev-build` volume; contents are absent from the host's `build/` |
+| `/workspace/base-prop-amm/build/anvil` | `anvil-build` volume; writable in `anvil`, read-only in `dev` |
 | `/home/dev/.cache` | `dev-cache` volume for tools using `XDG_CACHE_HOME` |
 
 Volumes survive container recreation. `docker compose down --volumes` deletes them.
