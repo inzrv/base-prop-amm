@@ -4,6 +4,7 @@
 
 #include "chains/base/base_gateway.hpp"
 #include "evm/types.hpp"
+#include "evm/transaction.hpp"
 #include "exchanges/binance/binance_gateway.hpp"
 #include "logging/logging.hpp"
 #include "market_data/events.hpp"
@@ -59,6 +60,10 @@ private:
 
     struct PublicationComponents {
         std::optional<evm::Address> account_address;
+        std::optional<publication::Options> options;
+        std::unique_ptr<evm::TransactionSigner> signer;
+        bool verified = false;
+        std::optional<std::uint64_t> last_confirmed_update;
         boost::asio::steady_timer wakeup;
         // Keep only the newest head not yet consumed by the publication coroutine.
         std::optional<evm::BlockHeader> next_block;
@@ -71,6 +76,9 @@ private:
     boost::asio::awaitable<void> run_publication();
     boost::asio::awaitable<void> process_publication(evm::BlockHeader block,
                                                      std::optional<market_data::QuoteUpdate> quote);
+    boost::asio::awaitable<void> verify_publisher(const publication::Options& options);
+    boost::asio::awaitable<void> publish_price(evm::BlockHeader block,
+                                               const publication::Options& options);
     void on_market_event(market_data::MarketDataEvent event);
     void on_base_event(chains::base::BaseEvent event);
     void process_quote(market_data::QuoteUpdate quote);

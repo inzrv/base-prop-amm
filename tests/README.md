@@ -12,6 +12,7 @@ between scenarios still need to be defined.
 | Test | Checks | Run individually |
 | --- | --- | --- |
 | [Anvil + market maker](integration/anvil-market-maker/README.md) | Block delivery over WebSocket, Application HTTP nonce queries, and graceful shutdown | `./tests/integration/anvil-market-maker/run.sh` |
+| [Price publication](integration/price-publication/README.md) | Three blocks awaiting inclusion, ordered signed transactions, latest quote, receipts, events, and contract price | `./tests/integration/price-publication/run.sh` |
 
 ## Adding a test
 

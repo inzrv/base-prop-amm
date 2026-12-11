@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace config = market_maker::config;
@@ -494,6 +495,45 @@ TEST_F(ConfigFile, RejectsMalformedHostsAndTargets)
             ExpectInvalid(document, pointer);
         }
     }
+}
+
+TEST_F(ConfigFile, PublicationIsExplicitAndDoesNotReadThePrivateKey)
+{
+    auto document = json::parse(valid_config);
+    Write(json::serialize(document));
+    EXPECT_FALSE(config::load(path_).publication.has_value());
+    document.as_object()["publication"] = nullptr;
+    Write(json::serialize(document));
+    EXPECT_FALSE(config::load(path_).publication.has_value());
+    document.as_object()["publication"] =
+        json::object{{"contract_address", "0x1111111111111111111111111111111111111111"},
+                     {"chain_id", 31337},
+                     {"private_key_env", "MM_TEST_UNSET_KEY"},
+                     {"symbol", "ETHUSDT"},
+                     {"gas_limit", 100000},
+                     {"max_fee_per_gas", 2000000000},
+                     {"max_priority_fee_per_gas", 1000000},
+                     {"max_quote_age_ms", 5000}};
+    Write(json::serialize(document));
+    const auto options = config::load(path_).publication;
+    ASSERT_TRUE(options.has_value());
+    EXPECT_EQ(options->chain_id, 31337u);
+    EXPECT_EQ(options->private_key_env, "MM_TEST_UNSET_KEY");
+    EXPECT_EQ(options->max_quote_age, 5s);
+    for (const auto& entry : document.at("publication").as_object()) {
+        auto missing = document;
+        missing.at("publication").as_object().erase(entry.key());
+        ExpectInvalid(missing, "/publication/" + std::string(entry.key()));
+    }
+    auto invalid = document;
+    invalid.at("publication").as_object()["max_priority_fee_per_gas"] = 2000000001;
+    ExpectInvalid(invalid, "/publication");
+    invalid = document;
+    invalid.at("publication").as_object()["contract_address"] = "0x11";
+    ExpectInvalid(invalid, "/publication");
+    invalid = std::move(document);
+    invalid.at("publication").as_object()["private_key"] = "do-not-store-keys-in-json";
+    ExpectInvalid(invalid, "/publication/private_key");
 }
 
 } // namespace

@@ -217,6 +217,35 @@ gateways::ReconnectOptions read_reconnect_options(const json::object& settings,
     return options;
 }
 
+publication::Options publication_options(const json::value& value,
+                                         const std::filesystem::path& path)
+{
+    constexpr std::string_view parent = "publication";
+    const auto& settings =
+        object(value, path, parent,
+               {"contract_address", "chain_id", "private_key_env", "symbol", "gas_limit",
+                "max_fee_per_gas", "max_priority_fee_per_gas", "max_quote_age_ms"});
+    const auto maximum = std::numeric_limits<std::uint64_t>::max();
+    publication::Options options{
+        .contract_address = text_field(settings, "contract_address", path, parent),
+        .chain_id = positive_integer(settings, "chain_id", path, parent, maximum),
+        .private_key_env = text_field(settings, "private_key_env", path, parent),
+        .symbol = text_field(settings, "symbol", path, parent),
+        .gas_limit = positive_integer(settings, "gas_limit", path, parent, maximum),
+        .max_fee_per_gas = positive_integer(settings, "max_fee_per_gas", path, parent, maximum),
+        .max_priority_fee_per_gas =
+            positive_integer(settings, "max_priority_fee_per_gas", path, parent, maximum),
+        .max_quote_age = duration_field(settings, "max_quote_age_ms", path, parent),
+    };
+    try {
+        publication::validate_options(options);
+        options.contract_address = evm::normalize_address(std::move(options.contract_address));
+    } catch (const std::exception& error) {
+        fail(path, parent, error.what());
+    }
+    return options;
+}
+
 } // namespace
 
 ApplicationOptions load(const std::filesystem::path& path)
@@ -227,7 +256,7 @@ ApplicationOptions load(const std::filesystem::path& path)
     if (error) {
         fail(path, "$", "invalid JSON: " + error.message());
     }
-    const auto& root = object(value, path, "$", {"binance", "base", "logging"});
+    const auto& root = object(value, path, "$", {"binance", "base", "logging", "publication"});
     const auto& binance =
         object(required(root, "binance", path, "$"), path, "binance", {"websocket", "reconnect"});
     constexpr std::string_view ws_path = "binance.websocket";
@@ -289,6 +318,10 @@ ApplicationOptions load(const std::filesystem::path& path)
             fail(path, "base.account_address", error.what());
         }
         options.base_account_address = address;
+    }
+    if (const auto* publication = root.if_contains("publication");
+        publication != nullptr && !publication->is_null()) {
+        options.publication = publication_options(*publication, path);
     }
     validate_endpoint(options.binance_endpoint, path, ws_path, "WebSocket");
     validate_endpoint(options.base_endpoint, path, http_path, "HTTP");

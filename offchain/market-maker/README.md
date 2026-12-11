@@ -6,9 +6,9 @@ Quote and block details are logged at `debug` level.
 New heads wake a single publication coroutine; queued heads are coalesced to the latest.
 When `base.account_address` is set, the publication step reads and logs that account's
 nonce over HTTP at the processed block number, even without Binance quotes.
-Omitting the address or setting it to `null` disables nonce queries. RPC failure stops
-the application; automatic retry is not implemented. Transaction preparation,
-signing, and transaction lifecycle management are not connected to this loop yet.
+Omitting the address or setting it to `null` disables diagnostic nonce queries.
+An optional `publication` section enables signed price updates to `PriceFeed`.
+See [publication](docs/publication.md) for configuration and transaction behavior.
 
 ## Build and run
 

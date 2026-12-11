@@ -5,6 +5,7 @@
 #include "exchanges/binance/options.hpp"
 #include "logging/options.hpp"
 #include "network/endpoint.hpp"
+#include "publication/options.hpp"
 
 #include <optional>
 
@@ -18,6 +19,7 @@ struct ApplicationOptions {
     chains::base::BaseGatewayOptions base_options;
     logging::Options logging;
     std::optional<evm::Address> base_account_address = std::nullopt;
+    std::optional<publication::Options> publication = std::nullopt;
 };
 
 } // namespace market_maker

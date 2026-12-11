@@ -1,6 +1,7 @@
 #include "application.hpp"
 #include "evm/encoding.hpp"
 #include "gateways/events.hpp"
+#include "publication/price_feed.hpp"
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/error.hpp>
@@ -64,11 +65,31 @@ Application::Application(ApplicationOptions options, std::shared_ptr<spdlog::log
       },
       publication_{
           .account_address = std::move(options.base_account_address),
+          .options = std::move(options.publication),
+          .signer = nullptr,
+          .last_confirmed_update = std::nullopt,
           .wakeup = asio::steady_timer(io_, asio::steady_timer::time_point::max()),
           .next_block = std::nullopt,
           .pending = std::nullopt,
       }
 {
+    if (publication_.options) {
+        publication::validate_options(*publication_.options);
+        const auto* key = std::getenv(publication_.options->private_key_env.c_str());
+        if (key == nullptr || *key == '\0') {
+            throw std::invalid_argument(
+                "Publication private key environment variable is not set: " +
+                publication_.options->private_key_env);
+        }
+        publication_.signer = std::make_unique<evm::TransactionSigner>(key);
+        const auto& address = publication_.signer->address();
+        if (publication_.account_address &&
+            evm::normalize_address(*publication_.account_address) != address) {
+            throw std::invalid_argument(
+                "base.account_address does not match the publication signer");
+        }
+        publication_.account_address = address;
+    }
 }
 
 asio::io_context::executor_type Application::executor() noexcept
@@ -241,12 +262,8 @@ asio::awaitable<void> Application::process_publication(evm::BlockHeader block,
                        block.hash, *publication_.account_address, nonce);
     }
 
-    // Reconcile pending attempts before preparing another transaction, even if
-    // Binance is unavailable. Transaction signing and reconciliation follow separately.
-    if (publication_.pending.has_value()) {
-        logger_->debug("Publication reconciliation deferred: block={} nonce={} "
-                       "reason=publication reconciliation is not implemented",
-                       block.number, publication_.pending->nonce);
+    if (publication_.options) {
+        co_await publish_price(std::move(block), *publication_.options);
         co_return;
     }
     if (!quote.has_value()) {
@@ -255,12 +272,137 @@ asio::awaitable<void> Application::process_publication(evm::BlockHeader block,
         co_return;
     }
 
-    // Once reconciliation can suspend, recheck feed state before preparing and
-    // submitting an update. A disconnect or reorg may invalidate these snapshots.
     logger_->debug("Publication deferred: block={} hash={} symbol={} update={} "
-                   "reason=transaction publishing is not implemented",
+                   "reason=publication is disabled",
                    block.number, block.hash, quote->symbol, quote->update_id);
     co_return;
+}
+
+asio::awaitable<void> Application::verify_publisher(const publication::Options& options)
+{
+    const auto chain_id = co_await base_.gateway.chain_id();
+    if (state_ != State::running) {
+        co_return;
+    }
+    if (chain_id != options.chain_id) {
+        throw std::runtime_error("Publication chain ID does not match the RPC node");
+    }
+    auto publisher = co_await base_.gateway.call(
+        {options.contract_address, evm::keccak256("publisher()").substr(0, 10)});
+    if (state_ != State::running) {
+        co_return;
+    }
+    if (publisher != "0x" + std::string(24, '0') + publication_.signer->address().substr(2)) {
+        throw std::runtime_error("PriceFeed publisher does not match the transaction signer");
+    }
+    auto decimals = co_await base_.gateway.call(
+        {options.contract_address, evm::keccak256("DECIMALS()").substr(0, 10)});
+    if (state_ != State::running) {
+        co_return;
+    }
+    if (decimals != "0x" + std::string(63, '0') + "8") {
+        throw std::runtime_error("PriceFeed must use 8 decimals");
+    }
+    publication_.verified = true;
+    logger_->info("Publisher ready: chain={} contract={} address={} symbol={}", chain_id,
+                  options.contract_address, publication_.signer->address(), options.symbol);
+}
+
+asio::awaitable<void> Application::publish_price(evm::BlockHeader block,
+                                                 const publication::Options& options)
+{
+    if (!publication_.verified) {
+        co_await verify_publisher(options);
+    }
+    if (state_ != State::running) {
+        co_return;
+    }
+    // Reconcile even while the quote feed is unavailable. Do not send another
+    // transaction until this nonce is known to have been mined successfully.
+    if (publication_.pending) {
+        const auto& attempt = publication_.pending->attempts.back();
+        const auto receipt =
+            co_await base_.gateway.get_transaction_receipt(attempt.transaction_hash);
+        if (state_ != State::running) {
+            co_return;
+        }
+        if (!receipt || receipt->block_number > block.number) {
+            logger_->debug("Publication pending: block={} nonce={} tx={}", block.number,
+                           publication_.pending->nonce, attempt.transaction_hash);
+            co_return;
+        }
+        if (receipt->block_number == block.number && receipt->block_hash != block.hash) {
+            throw std::runtime_error("Publication receipt disagrees with the observed block");
+        }
+        if (!receipt->succeeded) {
+            throw std::runtime_error("PriceFeed transaction reverted: " + attempt.transaction_hash);
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - attempt.submission_started_at);
+        logger_->info("Publication included: block={} nonce={} tx={} update={} elapsed_ms={}",
+                      receipt->block_number, publication_.pending->nonce, attempt.transaction_hash,
+                      attempt.source_quote.update_id, elapsed.count());
+        publication_.last_confirmed_update = attempt.source_quote.update_id;
+        publication_.pending.reset();
+    }
+
+    // Fetch the node's pending nonce, including the startup deployment transaction.
+    const auto nonce = co_await base_.gateway.get_transaction_count(publication_.signer->address());
+    if (state_ != State::running || !base_.latest_block || base_.latest_block->hash != block.hash ||
+        !binance_.latest_quote) {
+        co_return;
+    }
+    // Take the quote after all RPC waits; an update or disconnect can happen in any of them.
+    const auto quote = *binance_.latest_quote;
+    if (quote.symbol != options.symbol) {
+        throw std::runtime_error("Quote symbol does not match publication.symbol");
+    }
+    if (publication_.last_confirmed_update == quote.update_id) {
+        logger_->debug("Publication skipped: block={} reason=quote already published",
+                       block.number);
+        co_return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - quote.received_at > options.max_quote_age) {
+        logger_->debug("Publication skipped: block={} reason=stale quote", block.number);
+        co_return;
+    }
+    const auto price = publication::prepare_price_update(quote);
+    const auto signed_transaction = publication_.signer->sign({
+        .chain_id = options.chain_id,
+        .nonce = nonce,
+        .max_priority_fee_per_gas = options.max_priority_fee_per_gas,
+        .max_fee_per_gas = options.max_fee_per_gas,
+        .gas_limit = options.gas_limit,
+        .call = {options.contract_address, price.calldata},
+    });
+    publication_.pending = publication::PendingPublication{
+        .nonce = nonce,
+        .attempts = {{.transaction_hash = signed_transaction.hash,
+                      .signed_transaction = signed_transaction.raw,
+                      .source_quote = quote,
+                      .submission_started_at = std::chrono::steady_clock::now()}},
+    };
+    const auto age = std::chrono::duration_cast<std::chrono::microseconds>(
+        publication_.pending->attempts.back().submission_started_at - quote.received_at);
+    logger_->info(
+        "Publication submitting: block={} nonce={} tx={} update={} price={} quote_age_us={}",
+        block.number, nonce, signed_transaction.hash, quote.update_id, price.scaled_price,
+        age.count());
+    try {
+        const auto hash = co_await base_.gateway.send_raw_transaction(signed_transaction.raw);
+        if (hash != signed_transaction.hash) {
+            throw std::runtime_error("Submission returned an unexpected transaction hash");
+        }
+        logger_->info("Publication accepted: nonce={} tx={}", nonce, hash);
+    } catch (const boost::system::system_error& error) {
+        if (state_ == State::running) {
+            // Acceptance is unknown. Reconnect for receipt reads on the next head;
+            // retain the exact bytes/hash and never advance or resend this nonce here.
+            logger_->warn("Publication submission uncertain: nonce={} tx={} error={}", nonce,
+                          signed_transaction.hash, error.what());
+        }
+    }
 }
 
 void Application::on_market_event(market_data::MarketDataEvent event)

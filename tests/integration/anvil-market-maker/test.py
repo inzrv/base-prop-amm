@@ -194,6 +194,7 @@ def run(args, directory, result):
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise RuntimeError(f"market-maker executable not found: {binary}; build it first")
     config = json.loads(args.config.read_text(encoding="utf-8"))
+    config["publication"] = None
     config["base"]["account_address"] = args.address
     config["logging"].update(level="debug", console=True, file=None)
     for transport in ("http", "websocket"):

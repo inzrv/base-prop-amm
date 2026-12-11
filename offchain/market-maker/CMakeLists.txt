@@ -2,9 +2,11 @@ cmake_minimum_required(VERSION 3.20)
 project(base_prop_amm_market_maker LANGUAGES CXX)
 
 find_package(Boost 1.81 REQUIRED CONFIG)
-find_package(OpenSSL REQUIRED)
+find_package(OpenSSL 3.3 REQUIRED)
 find_package(Threads REQUIRED)
 find_package(spdlog 1.10 REQUIRED CONFIG)
+find_path(SECP256K1_INCLUDE_DIR secp256k1_recovery.h REQUIRED)
+find_library(SECP256K1_LIBRARY NAMES secp256k1 REQUIRED)
 
 add_library(market-maker-logging src/logging/logging.cpp)
 target_include_directories(market-maker-logging PUBLIC src)
@@ -15,9 +17,14 @@ add_library(market-maker-json src/json.cpp)
 target_link_libraries(market-maker-json PUBLIC Boost::headers)
 target_compile_features(market-maker-json PUBLIC cxx_std_20)
 
-add_library(market-maker-evm src/evm/encoding.cpp)
+add_library(market-maker-evm src/evm/encoding.cpp src/evm/transaction.cpp)
 target_include_directories(market-maker-evm PUBLIC src)
+target_include_directories(market-maker-evm SYSTEM PRIVATE ${SECP256K1_INCLUDE_DIR})
 target_compile_features(market-maker-evm PUBLIC cxx_std_20)
+target_link_libraries(market-maker-evm PRIVATE OpenSSL::Crypto ${SECP256K1_LIBRARY})
+
+add_library(market-maker-publication src/publication/price_feed.cpp)
+target_link_libraries(market-maker-publication PUBLIC market-maker-evm Boost::headers)
 
 add_library(market-maker-network
     src/network/endpoint.cpp
@@ -51,6 +58,7 @@ target_link_libraries(market-maker-base PUBLIC market-maker-network market-maker
 add_library(market-maker-application src/application.cpp src/config.cpp)
 target_link_libraries(market-maker-application PUBLIC market-maker-binance market-maker-base
                                                     market-maker-logging
+                                                    market-maker-publication
                                                 PRIVATE market-maker-json)
 
 add_executable(market-maker src/main.cpp)
@@ -58,7 +66,7 @@ target_link_libraries(market-maker PRIVATE market-maker-application)
 
 foreach(target market-maker market-maker-network market-maker-json market-maker-binance
                market-maker-base market-maker-logging market-maker-application market-maker-evm
-               market-maker-gateways)
+               market-maker-gateways market-maker-publication)
     set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
@@ -80,6 +88,10 @@ if(BUILD_TESTING)
     endif()
     add_executable(evm-encoding-test tests/evm_encoding_test.cpp)
     target_link_libraries(evm-encoding-test PRIVATE market-maker-evm)
+    add_executable(evm-transaction-test tests/evm_transaction_test.cpp)
+    target_link_libraries(evm-transaction-test PRIVATE market-maker-evm)
+    add_executable(price-feed-test tests/price_feed_test.cpp)
+    target_link_libraries(price-feed-test PRIVATE market-maker-publication)
     add_executable(gateway-helpers-test tests/gateway_helpers_test.cpp)
     target_link_libraries(gateway-helpers-test PRIVATE market-maker-gateways OpenSSL::SSL)
     add_executable(ws-client-test tests/ws_client_test.cpp)
@@ -113,7 +125,7 @@ if(BUILD_TESTING)
     foreach(target ws-client-test http-client-test tls-client-test connection-helpers-test
                    binance-messages-test binance-gateway-test application-test config-test
                    logging-test base-messages-test base-gateway-test evm-encoding-test
-                   gateway-helpers-test)
+                   gateway-helpers-test evm-transaction-test price-feed-test)
         target_link_libraries(${target} PRIVATE GTest::gtest_main)
         set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

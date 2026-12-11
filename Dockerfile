@@ -18,6 +18,7 @@ RUN apt-get update \
         less \
         libboost-dev \
         libgtest-dev \
+        libsecp256k1-dev \
         libspdlog-dev \
         libssl-dev \
         libstdc++6 \

@@ -40,6 +40,7 @@
       "max_delay_ms": 30000
     }
   },
+  "publication": null,
   "logging": {
     "level": "debug",
     "console": true,

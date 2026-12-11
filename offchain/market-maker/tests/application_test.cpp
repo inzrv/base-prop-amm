@@ -268,7 +268,7 @@ TEST_F(ApplicationLoopback, PublicationUsesLatestQuoteWhenBlockArrives)
     const auto marker = "[debug] [application] Publication deferred: block=100 hash=0x" +
                         std::string(64, 'a') +
                         " symbol=ETHUSDT update=101 "
-                        "reason=transaction publishing is not implemented";
+                        "reason=publication is disabled";
     const auto first_step = output.find(marker);
     ASSERT_NE(first_step, std::string::npos);
     EXPECT_EQ(output.find("[application] Publication ", first_step + marker.size()),
@@ -660,6 +660,313 @@ TEST_F(ApplicationLoopback, InvalidatesBlockBeforeResubscribing)
     EXPECT_TRUE(invalidated);
     EXPECT_FALSE(application.latest_block().has_value());
     EXPECT_EQ(logs.str().find("failed"), std::string::npos);
+}
+
+class ApplicationPublishing : public ApplicationLoopback {
+protected:
+    static constexpr auto test_address = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
+
+    void SetUp() override
+    {
+        ApplicationLoopback::SetUp();
+        if (IsSkipped() || HasFatalFailure()) {
+            return;
+        }
+        OpenListener(http_acceptor_, http_port_);
+        if (const auto* old = std::getenv("MM_TEST_PRIVATE_KEY")) {
+            previous_key_ = old;
+        }
+        ASSERT_EQ(::setenv("MM_TEST_PRIVATE_KEY",
+                           "0x0000000000000000000000000000000000000000000000000000000000000001", 1),
+                  0);
+    }
+
+    void TearDown() override
+    {
+        if (previous_key_) {
+            ::setenv("MM_TEST_PRIVATE_KEY", previous_key_->c_str(), 1);
+        } else {
+            ::unsetenv("MM_TEST_PRIVATE_KEY");
+        }
+    }
+
+    ApplicationOptions publishing_options() const
+    {
+        auto result = options();
+        result.base_endpoint.port = http_port_;
+        result.base_options.http_options.request_timeout = 2s;
+        result.publication = market_maker::publication::Options{
+            .contract_address = "0x1111111111111111111111111111111111111111",
+            .chain_id = 31337,
+            .private_key_env = "MM_TEST_PRIVATE_KEY",
+        };
+        return result;
+    }
+
+    boost::json::object Read(tcp::socket& socket, std::string_view method)
+    {
+        auto request = boost::json::parse(read_request(socket).body()).as_object();
+        EXPECT_EQ(request.at("method").as_string(), method);
+        return request;
+    }
+
+    void Respond(tcp::socket& socket, const boost::json::object& request, boost::json::value result)
+    {
+        http::response<http::string_body> response{http::status::ok, 11};
+        response.body() = boost::json::serialize(boost::json::object{
+            {"jsonrpc", "2.0"}, {"id", request.at("id")}, {"result", std::move(result)}});
+        response.prepare_payload();
+        http::write(socket, response);
+    }
+
+    void Reply(tcp::socket& socket, std::string_view method, boost::json::value result)
+    {
+        Respond(socket, Read(socket, method), std::move(result));
+    }
+
+    void VerifyPublisher(tcp::socket& socket)
+    {
+        Reply(socket, "eth_getTransactionCount", "0x7");
+        Reply(socket, "eth_chainId", "0x7a69");
+        Reply(
+            socket, "eth_call",
+            boost::json::value("0x" + std::string(24, '0') + std::string(test_address).substr(2)));
+        Reply(socket, "eth_call", boost::json::value("0x" + std::string(63, '0') + "8"));
+    }
+
+    void Quote(ServerStream& binance, std::uint64_t update)
+    {
+        auto quote = boost::json::parse(quote_message);
+        quote.as_object()["u"] = update;
+        quote.as_object()["b"] = std::to_string(update);
+        quote.as_object()["a"] = std::to_string(update + 2);
+        binance.write(asio::buffer(boost::json::serialize(quote)));
+        ping_and_expect_pong(binance);
+    }
+
+    std::string Submission(tcp::socket& socket, Application& application, std::uint64_t nonce,
+                           std::uint64_t update, bool respond = true)
+    {
+        const auto request = Read(socket, "eth_sendRawTransaction");
+        std::promise<std::string> inspected;
+        auto inspection = inspected.get_future();
+        asio::post(application.executor(), [&] {
+            const auto& pending = application.pending_publication();
+            if (!pending || pending->attempts.size() != 1) {
+                ADD_FAILURE() << "Submission was not retained before the RPC await";
+                inspected.set_value("");
+                return;
+            }
+            const auto& attempt = pending->attempts.front();
+            EXPECT_EQ(pending->nonce, nonce);
+            EXPECT_EQ(attempt.source_quote.update_id, update);
+            EXPECT_EQ(attempt.signed_transaction, request.at("params").as_array()[0].as_string());
+            inspected.set_value(attempt.transaction_hash);
+        });
+        const auto hash = inspection.get();
+        if (respond) {
+            Respond(socket, request, boost::json::value(hash));
+        }
+        return hash;
+    }
+
+    boost::json::value Receipt(const std::string& hash, bool succeeded)
+    {
+        return boost::json::object{{"transactionHash", hash},
+                                   {"blockHash", "0x" + std::string(64, 'c')},
+                                   {"blockNumber", "0x66"},
+                                   {"status", succeeded ? "0x1" : "0x0"}};
+    }
+
+    void
+    WithPublishing(Application& application,
+                   const std::function<void(ServerStream&, ServerStream&, tcp::socket&)>& action,
+                   int expected = EXIT_SUCCESS)
+    {
+        WithFeeds(
+            [&](ServerStream& binance, ServerStream& base) {
+                struct StopOnExit {
+                    Application& application;
+                    ~StopOnExit()
+                    {
+                        application.stop();
+                    }
+                } cleanup{application};
+                Quote(binance, 100);
+                base.write(asio::buffer(block_message("0x64", 'a', '9')));
+                auto socket = http_acceptor_.accept();
+                action(binance, base, socket);
+            },
+            [&] { EXPECT_EQ(application.run(), expected); });
+    }
+
+    tcp::acceptor http_acceptor_{server_context_};
+    std::string http_port_;
+    std::optional<std::string> previous_key_;
+};
+
+TEST_F(ApplicationPublishing, WaitsForReceiptAndUsesLatestQuoteAfterRpcWaits)
+{
+    std::ostringstream logs;
+    Application application(publishing_options(), test_logger(logs));
+    WithPublishing(application,
+                   [&](ServerStream& binance, ServerStream& base, tcp::socket& socket) {
+                       VerifyPublisher(socket);
+                       const auto nonce_request = Read(socket, "eth_getTransactionCount");
+                       EXPECT_EQ(nonce_request.at("params").as_array()[1], "pending");
+                       Quote(binance, 101); // Arrives during the pending nonce RPC.
+                       Respond(socket, nonce_request, "0x7");
+                       const auto first = Submission(socket, application, 7, 101);
+                       Quote(binance, 102);
+                       base.write(asio::buffer(block_message("0x65", 'b', 'a')));
+                       Reply(socket, "eth_getTransactionCount", "0x7");
+                       const auto receipt_request = Read(socket, "eth_getTransactionReceipt");
+                       EXPECT_EQ(receipt_request.at("params").as_array()[0].as_string(), first);
+                       Respond(socket, receipt_request, nullptr);
+                       // The next RPC must belong to the next head, not a second submission.
+                       base.write(asio::buffer(block_message("0x66", 'c', 'b')));
+                       Reply(socket, "eth_getTransactionCount", "0x8");
+                       Reply(socket, "eth_getTransactionReceipt", Receipt(first, true));
+                       Reply(socket, "eth_getTransactionCount", "0x8");
+                       Submission(socket, application, 8, 102, false);
+                       // Cancellation after writing the request must retain its signed bytes/hash.
+                       application.stop();
+                       drain_until_peer_closed(socket);
+                   });
+    ASSERT_TRUE(application.pending_publication().has_value());
+    EXPECT_EQ(application.pending_publication()->nonce, 8u);
+    EXPECT_NE(logs.str().find("Publication included: block=102 nonce=7"), std::string::npos);
+}
+
+TEST_F(ApplicationPublishing, LostSubmissionResponseKeepsHashAndOnlyQueriesReceipt)
+{
+    std::ostringstream logs;
+    Application application(publishing_options(), test_logger(logs));
+    std::string first;
+    WithPublishing(application,
+                   [&](ServerStream& binance, ServerStream& base, tcp::socket& socket) {
+                       VerifyPublisher(socket);
+                       Reply(socket, "eth_getTransactionCount", "0x7");
+                       first = Submission(socket, application, 7, 100, false);
+                       socket.close();
+                       Quote(binance, 101);
+                       base.write(asio::buffer(block_message("0x65", 'b', 'a')));
+                       auto reconnected = http_acceptor_.accept();
+                       Reply(reconnected, "eth_getTransactionCount", "0x7");
+                       const auto receipt_request = Read(reconnected, "eth_getTransactionReceipt");
+                       EXPECT_EQ(receipt_request.at("params").as_array()[0].as_string(), first);
+                       Respond(reconnected, receipt_request, nullptr);
+                       application.stop();
+                       drain_until_peer_closed(reconnected);
+                   });
+    ASSERT_TRUE(application.pending_publication().has_value());
+    EXPECT_EQ(application.pending_publication()->attempts.front().transaction_hash, first);
+    EXPECT_EQ(application.pending_publication()->nonce, 7u);
+    EXPECT_NE(logs.str().find("Publication submission uncertain:"), std::string::npos);
+}
+
+TEST_F(ApplicationPublishing, RevertedReceiptStopsWithoutAdvancingNonce)
+{
+    std::ostringstream logs;
+    Application application(publishing_options(), test_logger(logs));
+    WithPublishing(
+        application,
+        [&](ServerStream&, ServerStream& base, tcp::socket& socket) {
+            VerifyPublisher(socket);
+            Reply(socket, "eth_getTransactionCount", "0x7");
+            const auto hash = Submission(socket, application, 7, 100);
+            base.write(asio::buffer(block_message("0x66", 'c', 'b')));
+            Reply(socket, "eth_getTransactionCount", "0x8");
+            Reply(socket, "eth_getTransactionReceipt", Receipt(hash, false));
+            drain_until_peer_closed(socket);
+        },
+        EXIT_FAILURE);
+    ASSERT_TRUE(application.pending_publication().has_value());
+    EXPECT_EQ(application.pending_publication()->nonce, 7u);
+    EXPECT_NE(logs.str().find("PriceFeed transaction reverted"), std::string::npos);
+}
+
+TEST_F(ApplicationPublishing, RejectsWrongChainBeforeAnySubmission)
+{
+    std::ostringstream logs;
+    Application application(publishing_options(), test_logger(logs));
+    WithPublishing(
+        application,
+        [&](ServerStream&, ServerStream&, tcp::socket& socket) {
+            Reply(socket, "eth_getTransactionCount", "0x7");
+            Reply(socket, "eth_chainId", "0x1");
+            drain_until_peer_closed(socket);
+        },
+        EXIT_FAILURE);
+    EXPECT_FALSE(application.pending_publication().has_value());
+    EXPECT_NE(logs.str().find("chain ID does not match"), std::string::npos);
+}
+
+TEST_F(ApplicationPublishing, RejectsWrongPublisherBeforeAnySubmission)
+{
+    std::ostringstream logs;
+    Application application(publishing_options(), test_logger(logs));
+    WithPublishing(
+        application,
+        [&](ServerStream&, ServerStream&, tcp::socket& socket) {
+            Reply(socket, "eth_getTransactionCount", "0x7");
+            Reply(socket, "eth_chainId", "0x7a69");
+            Reply(socket, "eth_call", boost::json::value("0x" + std::string(64, '0')));
+            drain_until_peer_closed(socket);
+        },
+        EXIT_FAILURE);
+    EXPECT_FALSE(application.pending_publication().has_value());
+    EXPECT_NE(logs.str().find("publisher does not match"), std::string::npos);
+}
+
+TEST_F(ApplicationPublishing, StaleQuoteDoesNotProduceATransaction)
+{
+    std::ostringstream logs;
+    auto settings = publishing_options();
+    ASSERT_TRUE(settings.publication.has_value());
+    settings.publication->max_quote_age = 1ms;
+    std::promise<void> skipped;
+    auto notification = skipped.get_future();
+    auto logger = test_logger(logs);
+    logger->sinks().push_back(std::make_shared<MessageObserver>([&](std::string_view message) {
+        if (message.find("reason=stale quote") != std::string_view::npos) {
+            skipped.set_value();
+        }
+    }));
+    Application application(std::move(settings), logger);
+    WithPublishing(application, [&](ServerStream&, ServerStream&, tcp::socket& socket) {
+        VerifyPublisher(socket);
+        const auto request = Read(socket, "eth_getTransactionCount");
+        std::this_thread::sleep_for(5ms);
+        Respond(socket, request, "0x7");
+        await_publication(notification, application);
+    });
+    EXPECT_FALSE(application.pending_publication().has_value());
+}
+
+TEST_F(ApplicationPublishing, NodeRejectionStopsAndRetainsTheAttempt)
+{
+    std::ostringstream logs;
+    Application application(publishing_options(), test_logger(logs));
+    WithPublishing(
+        application,
+        [&](ServerStream&, ServerStream&, tcp::socket& socket) {
+            VerifyPublisher(socket);
+            Reply(socket, "eth_getTransactionCount", "0x7");
+            const auto request = Read(socket, "eth_sendRawTransaction");
+            http::response<http::string_body> response{http::status::ok, 11};
+            response.body() = boost::json::serialize(boost::json::object{
+                {"jsonrpc", "2.0"},
+                {"id", request.at("id")},
+                {"error", boost::json::object{{"code", -32000}, {"message", "nonce too low"}}}});
+            response.prepare_payload();
+            http::write(socket, response);
+            drain_until_peer_closed(socket);
+        },
+        EXIT_FAILURE);
+    ASSERT_TRUE(application.pending_publication().has_value());
+    EXPECT_EQ(application.pending_publication()->nonce, 7u);
+    EXPECT_NE(logs.str().find("nonce too low"), std::string::npos);
 }
 
 } // namespace
