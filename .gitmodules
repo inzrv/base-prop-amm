@@ -1,0 +1,3 @@
+[submodule "third_party/docs-kit"]
+	path = third_party/docs-kit
+	url = https://github.com/inzrv/docs-kit.git

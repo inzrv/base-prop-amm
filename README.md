@@ -1,21 +1,38 @@
-# base-prop-amm
+# Base Prop AMM
 
-Proprietary AMM research and development on Base.
+An experimental proprietary automated market maker for Base, built with C++20
+and Solidity. The project explores how to price swaps using live exchange data
+while accounting for inventory risk, transaction latency and gas costs.
 
-Status: scaffolds, development container, and a local Base fork via Anvil.
-The market maker uses C++20. Solidity contracts use Foundry; Anvil deploys a
-minimal `PriceFeed` at startup. The quoting model is undecided.
+The prototype publishes the ETH/USDT midpoint from Binance Spot to a local
+`PriceFeed` contract. It signs transactions, replaces pending updates and
+tracks receipts. Swap execution and inventory-aware pricing are planned.
 
-See [development](docs/development.md) for container commands and storage,
-and [architecture](docs/architecture.md) for open design decisions.
+## Quick start
 
-## Layout
+Run all three integration scenarios with isolated Anvil nodes and simulated quotes.
 
-| Directory | Purpose |
-| --- | --- |
-| [`contracts/`](contracts/README.md) | On-chain code and tests |
-| [`offchain/`](offchain/README.md) | Market data, quoting, inventory controls, contract updates |
-| [`research/`](research/README.md) | Models, experiments, findings |
-| [`tests/`](tests/README.md) | Cross-component tests |
-| [`scripts/`](scripts/README.md) | Development utilities |
-| `docs/` | Design and development notes |
+```sh
+docker compose run --rm --build dev ./tests/run-all.sh
+```
+
+See the [quick start](docs/getting-started/quick-start.md) for expected results
+or the [development guide](docs/getting-started/development.md) to use live
+Binance data and a local Base fork.
+
+## Documentation
+
+The local site uses [Docs Kit](https://github.com/inzrv/docs-kit). From the
+repository root, initialize the submodule and start the preview.
+
+```sh
+git submodule update --init third_party/docs-kit
+docker compose up -d --build --wait docs
+```
+
+Open [the documentation](http://127.0.0.1:3000/).
+
+- [Overview](docs/index.md)
+- [Architecture](docs/architecture.md)
+- [Roadmap](docs/research/roadmap.md)
+- [Experiments](docs/research/experiments.md)

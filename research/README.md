@@ -1,6 +1,4 @@
 # Research
 
-Record each experiment's question, data source and period, parameters, run
-command, and result.
-
-`data/` and `output/` are excluded from Git. Commit experiment code and conclusions.
+See [experiments and results](../docs/research/experiments.md) for the recorded
+scenarios, timing metrics and reporting format.

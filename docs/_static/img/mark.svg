@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+  <title>Base Prop AMM</title>
+  <rect width="36" height="36" rx="10" fill="#204edb"/>
+  <path d="M7 23h7v-7h7V9h8" stroke="white" fill="none" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M19 27h10v-9" stroke="#90eedb" fill="none" stroke-width="3" stroke-linejoin="round"/>
+</svg>
