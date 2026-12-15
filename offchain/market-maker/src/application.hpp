@@ -77,8 +77,15 @@ private:
     boost::asio::awaitable<void> process_publication(evm::BlockHeader block,
                                                      std::optional<market_data::QuoteUpdate> quote);
     boost::asio::awaitable<void> verify_publisher(const publication::Options& options);
-    boost::asio::awaitable<void> publish_price(evm::BlockHeader block,
+    boost::asio::awaitable<std::optional<std::uint64_t>>
+    find_confirmed_update(const evm::BlockHeader& block,
+                          const publication::PendingPublication& pending);
+    boost::asio::awaitable<void> publish_price(evm::BlockHeader block, evm::Nonce block_nonce,
                                                const publication::Options& options);
+    boost::asio::awaitable<void> submit_price(const publication::Options& options,
+                                              evm::BlockNumber block, evm::Nonce nonce,
+                                              publication::Fees fees,
+                                              market_data::QuoteUpdate quote);
     void on_market_event(market_data::MarketDataEvent event);
     void on_base_event(chains::base::BaseEvent event);
     void process_quote(market_data::QuoteUpdate quote);

@@ -106,22 +106,32 @@ bool boolean_field(const json::object& object, const char* field, const std::fil
     return value.as_bool();
 }
 
-std::uint64_t positive_integer(const json::object& object, const char* field,
-                               const std::filesystem::path& path, std::string_view parent,
-                               std::uint64_t maximum)
+std::uint64_t integer_field(const json::object& object, const char* field,
+                            const std::filesystem::path& path, std::string_view parent,
+                            std::uint64_t minimum, std::uint64_t maximum)
 {
     const auto& value = required(object, field, path, parent);
     std::uint64_t number = 0;
     if (value.is_uint64()) {
         number = value.as_uint64();
-    } else if (value.is_int64() && value.as_int64() > 0) {
+    } else if (value.is_int64() && value.as_int64() >= 0) {
         number = static_cast<std::uint64_t>(value.as_int64());
+    } else {
+        fail(path, field_path(parent, field), "must be a nonnegative integer");
     }
-    if (number == 0 || number > maximum) {
+    if (number < minimum || number > maximum) {
         fail(path, field_path(parent, field),
-             "must be an integer between 1 and " + std::to_string(maximum));
+             "must be an integer between " + std::to_string(minimum) + " and " +
+                 std::to_string(maximum));
     }
     return number;
+}
+
+std::uint64_t positive_integer(const json::object& object, const char* field,
+                               const std::filesystem::path& path, std::string_view parent,
+                               std::uint64_t maximum)
+{
+    return integer_field(object, field, path, parent, 1, maximum);
 }
 
 std::chrono::milliseconds duration_field(const json::object& object, const char* field,
@@ -224,7 +234,8 @@ publication::Options publication_options(const json::value& value,
     const auto& settings =
         object(value, path, parent,
                {"contract_address", "chain_id", "private_key_env", "symbol", "gas_limit",
-                "max_fee_per_gas", "max_priority_fee_per_gas", "max_quote_age_ms"});
+                "max_fee_per_gas", "max_priority_fee_per_gas", "max_quote_age_ms",
+                "max_replacements", "replacement_fee_cap_per_gas"});
     const auto maximum = std::numeric_limits<std::uint64_t>::max();
     publication::Options options{
         .contract_address = text_field(settings, "contract_address", path, parent),
@@ -237,6 +248,15 @@ publication::Options publication_options(const json::value& value,
             positive_integer(settings, "max_priority_fee_per_gas", path, parent, maximum),
         .max_quote_age = duration_field(settings, "max_quote_age_ms", path, parent),
     };
+    if (settings.contains("max_replacements")) {
+        options.max_replacements =
+            integer_field(settings, "max_replacements", path, parent, 0, maximum);
+    }
+    if (settings.contains("replacement_fee_cap_per_gas")) {
+        options.replacement_fee_cap_per_gas =
+            integer_field(settings, "replacement_fee_cap_per_gas", path, parent,
+                          options.max_fee_per_gas, maximum);
+    }
     try {
         publication::validate_options(options);
         options.contract_address = evm::normalize_address(std::move(options.contract_address));

@@ -10,31 +10,24 @@ MM, pending transactions, interval mining, or process changing the chain:
 Use `--skip-build` as the first argument to reuse the binary. `--help` lists RPC,
 binary, config, deployment metadata, timeout, and artifact options.
 
-The test uses the real Application and a local Binance WebSocket fixture. It:
+The test checks the deployment and empty transaction pool, snapshots Anvil and
+disables automining. It runs MM with a local Binance WebSocket fixture and the
+public first-account key in the child process environment.
 
-- Verifies deployed bytecode, publisher, and contract precision.
-- Requires an empty transaction pool (`txpool_status`, both `pending` and `queued`).
-  Generated Base system transactions in the pending block do not count as pool entries.
-- Sends known quotes and mines blocks manually.
-- Mines three linked blocks without the first transaction, with a new quote before
-  each block. Waits for MM to check each head and verifies the same pending hash and
-  nonce, no additional submissions, and unchanged contract price and account nonce.
-- Checks two EIP-1559 transactions from the Anvil deployer, successive nonces,
-  successful receipts, exact `PriceUpdated` logs, and stored prices.
-- Confirms that quotes arriving while a transaction is pending coalesce to the
-  latest update and that the same update is not sent again.
-- Checks clean MM shutdown on SIGINT.
+1. Submit one price and replace it three times with the same nonce. Verify each
+   signed transaction's calldata and both fee fields, rounded up by 10% in wei.
+   Exactly one transaction must remain in the pool.
+2. Mine three more blocks with newer quotes. At the replacement limit, MM must
+   keep the last hash and nonce pending. The contract price must stay unchanged.
+3. Mine the winning attempt, then the latest quote at the next nonce with the
+   original fees. Check receipts, `PriceUpdated` events, stored prices and
+   suppression of duplicate updates.
 
-No live Binance access is needed. The test uses Anvil's public first-account key
-only in the child's environment. Generated config contains the environment name.
+To delay inclusion, the test removes the pending transaction, pauses only its MM
+child, mines one block and restores the signed bytes before resuming MM. This
+ensures that each replacement competes with the previous transaction in Anvil.
 
-The test snapshots Anvil, disables automining, sends two updates, and mines six
-blocks. To delay inclusion, it retains the first transaction's signed bytes,
-removes it from the local pool, mines three blocks, and resubmits those same bytes.
-The original transaction must then succeed before MM sends the latest quote.
-Cleanup stops MM, drops any submitted transactions still pending, reverts
-the snapshot, and restores the original automining setting. It verifies the old
-block height, price, and account nonce. Run this scenario separately from others.
-
-Artifacts: `build/test-results/price-publication/run-*/{config.json,market-maker.log,result.json}`.
-`result.json` includes each waiting block and its pending hash, nonce, and quote update ID.
+Cleanup stops MM with SIGINT, drops outstanding test transactions, reverts the
+snapshot and restores automining. It verifies the original height, price and nonce.
+Each run saves the config, log and `result.json` with attempts, waiting blocks
+and receipts under `build/test-results/price-publication/run-*/`.

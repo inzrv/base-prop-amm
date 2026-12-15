@@ -1,11 +1,40 @@
 #include "publication/price_feed.hpp"
+#include "publication/fees.hpp"
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <stdexcept>
 #include <string>
 
 namespace {
+
+using market_maker::publication::replacement_fees;
+
+TEST(ReplacementFees, CompoundsBothFeesAndRoundsEachUpToTheNextWei)
+{
+    const auto first = replacement_fees({101, 1}, 124);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(first->max_fee_per_gas, 112u);
+    EXPECT_EQ(first->max_priority_fee_per_gas, 2u);
+    const auto second = replacement_fees(*first, 124);
+    ASSERT_TRUE(second.has_value());
+    EXPECT_EQ(second->max_fee_per_gas, 124u);
+    EXPECT_EQ(second->max_priority_fee_per_gas, 3u);
+    EXPECT_FALSE(replacement_fees(*first, 123));
+}
+
+TEST(ReplacementFees, RefusesOverflowWithoutClampingOrWrapping)
+{
+    constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+    constexpr auto largest = (maximum / 11) * 10 + (maximum % 11) * 10 / 11;
+    const auto fees = replacement_fees({largest, largest}, maximum);
+    ASSERT_TRUE(fees.has_value());
+    EXPECT_EQ(fees->max_fee_per_gas, maximum);
+    EXPECT_EQ(fees->max_priority_fee_per_gas, maximum);
+    EXPECT_FALSE(replacement_fees({largest + 1, 1}, maximum));
+    EXPECT_FALSE(replacement_fees({maximum, 1}, maximum));
+}
 
 market_maker::publication::PriceUpdate price(std::string bid, std::string ask)
 {

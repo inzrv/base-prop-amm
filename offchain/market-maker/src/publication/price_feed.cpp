@@ -61,7 +61,9 @@ void validate_options(const Options& options)
 {
     evm::validate_address(options.contract_address);
     if (options.chain_id == 0 || options.gas_limit == 0 || options.max_fee_per_gas == 0 ||
+        options.max_priority_fee_per_gas == 0 ||
         options.max_priority_fee_per_gas > options.max_fee_per_gas ||
+        options.max_fee_per_gas > options.replacement_fee_cap_per_gas ||
         options.max_quote_age.count() <= 0 || options.symbol.empty() ||
         options.private_key_env.empty() ||
         options.private_key_env.find('\0') != std::string::npos ||

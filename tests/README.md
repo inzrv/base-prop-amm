@@ -12,7 +12,11 @@ between scenarios still need to be defined.
 | Test | Checks | Run individually |
 | --- | --- | --- |
 | [Anvil + market maker](integration/anvil-market-maker/README.md) | Block delivery over WebSocket, Application HTTP nonce queries, and graceful shutdown | `./tests/integration/anvil-market-maker/run.sh` |
-| [Price publication](integration/price-publication/README.md) | Three blocks awaiting inclusion, ordered signed transactions, latest quote, receipts, events, and contract price | `./tests/integration/price-publication/run.sh` |
+| [Price publication](integration/price-publication/README.md) | Same-nonce replacements, 10% fee bumps, three blocks at the limit, receipts, events and stored prices | `./tests/integration/price-publication/run.sh` |
+| [Price replacement](integration/price-replacement/README.md) | The original transaction wins after Anvil accepts a replacement. MM publishes the latest quote at the next nonce | `./tests/integration/price-replacement/run.sh` |
+
+Both price tests use [support/publication.py](integration/support/publication.py)
+for the local quote feed, Anvil snapshots and MM startup and shutdown.
 
 ## Adding a test
 

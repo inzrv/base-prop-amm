@@ -2,6 +2,7 @@
 
 #include "evm/types.hpp"
 #include "market_data/events.hpp"
+#include "fees.hpp"
 
 #include <chrono>
 #include <vector>
@@ -14,6 +15,8 @@ struct TransactionAttempt {
     evm::Hash transaction_hash;
     evm::HexData signed_transaction;
     market_data::QuoteUpdate source_quote;
+    Fees fees;
+    evm::BlockNumber submitted_at_block = 0;
     // The start of submission does not imply acceptance by the node.
     std::chrono::steady_clock::time_point submission_started_at;
 };

@@ -745,19 +745,19 @@ protected:
     }
 
     std::string Submission(tcp::socket& socket, Application& application, std::uint64_t nonce,
-                           std::uint64_t update, bool respond = true)
+                           std::uint64_t update, std::size_t attempt_count = 1, bool respond = true)
     {
         const auto request = Read(socket, "eth_sendRawTransaction");
         std::promise<std::string> inspected;
         auto inspection = inspected.get_future();
         asio::post(application.executor(), [&] {
             const auto& pending = application.pending_publication();
-            if (!pending || pending->attempts.size() != 1) {
+            if (!pending || pending->attempts.size() != attempt_count) {
                 ADD_FAILURE() << "Submission was not retained before the RPC await";
                 inspected.set_value("");
                 return;
             }
-            const auto& attempt = pending->attempts.front();
+            const auto& attempt = pending->attempts.back();
             EXPECT_EQ(pending->nonce, nonce);
             EXPECT_EQ(attempt.source_quote.update_id, update);
             EXPECT_EQ(attempt.signed_transaction, request.at("params").as_array()[0].as_string());
@@ -776,6 +776,25 @@ protected:
                                    {"blockHash", "0x" + std::string(64, 'c')},
                                    {"blockNumber", "0x66"},
                                    {"status", succeeded ? "0x1" : "0x0"}};
+    }
+
+    void ReplyReceipt(tcp::socket& socket, const std::string& hash, boost::json::value result)
+    {
+        const auto request = Read(socket, "eth_getTransactionReceipt");
+        EXPECT_EQ(request.at("params").as_array()[0].as_string(), hash);
+        Respond(socket, request, std::move(result));
+    }
+
+    void RejectSubmission(tcp::socket& socket, std::string_view message)
+    {
+        const auto request = Read(socket, "eth_sendRawTransaction");
+        http::response<http::string_body> response{http::status::ok, 11};
+        response.body() = boost::json::serialize(boost::json::object{
+            {"jsonrpc", "2.0"},
+            {"id", request.at("id")},
+            {"error", boost::json::object{{"code", -32000}, {"message", message}}}});
+        response.prepare_payload();
+        http::write(socket, response);
     }
 
     void
@@ -805,7 +824,7 @@ protected:
     std::optional<std::string> previous_key_;
 };
 
-TEST_F(ApplicationPublishing, WaitsForReceiptAndUsesLatestQuoteAfterRpcWaits)
+TEST_F(ApplicationPublishing, UnchangedQuoteWaitsForReceiptAndUsesLatestQuoteAfterRpcWaits)
 {
     std::ostringstream logs;
     Application application(publishing_options(), test_logger(logs));
@@ -817,18 +836,15 @@ TEST_F(ApplicationPublishing, WaitsForReceiptAndUsesLatestQuoteAfterRpcWaits)
                        Quote(binance, 101); // Arrives during the pending nonce RPC.
                        Respond(socket, nonce_request, "0x7");
                        const auto first = Submission(socket, application, 7, 101);
-                       Quote(binance, 102);
                        base.write(asio::buffer(block_message("0x65", 'b', 'a')));
                        Reply(socket, "eth_getTransactionCount", "0x7");
-                       const auto receipt_request = Read(socket, "eth_getTransactionReceipt");
-                       EXPECT_EQ(receipt_request.at("params").as_array()[0].as_string(), first);
-                       Respond(socket, receipt_request, nullptr);
                        // The next RPC must belong to the next head, not a second submission.
                        base.write(asio::buffer(block_message("0x66", 'c', 'b')));
                        Reply(socket, "eth_getTransactionCount", "0x8");
-                       Reply(socket, "eth_getTransactionReceipt", Receipt(first, true));
+                       Quote(binance, 102);
+                       ReplyReceipt(socket, first, Receipt(first, true));
                        Reply(socket, "eth_getTransactionCount", "0x8");
-                       Submission(socket, application, 8, 102, false);
+                       Submission(socket, application, 8, 102, 1, false);
                        // Cancellation after writing the request must retain its signed bytes/hash.
                        application.stop();
                        drain_until_peer_closed(socket);
@@ -838,7 +854,7 @@ TEST_F(ApplicationPublishing, WaitsForReceiptAndUsesLatestQuoteAfterRpcWaits)
     EXPECT_NE(logs.str().find("Publication included: block=102 nonce=7"), std::string::npos);
 }
 
-TEST_F(ApplicationPublishing, LostSubmissionResponseKeepsHashAndOnlyQueriesReceipt)
+TEST_F(ApplicationPublishing, LostResponseRetainsOriginalHashAcrossReplacements)
 {
     std::ostringstream logs;
     Application application(publishing_options(), test_logger(logs));
@@ -847,22 +863,130 @@ TEST_F(ApplicationPublishing, LostSubmissionResponseKeepsHashAndOnlyQueriesRecei
                    [&](ServerStream& binance, ServerStream& base, tcp::socket& socket) {
                        VerifyPublisher(socket);
                        Reply(socket, "eth_getTransactionCount", "0x7");
-                       first = Submission(socket, application, 7, 100, false);
+                       first = Submission(socket, application, 7, 100, 1, false);
                        socket.close();
                        Quote(binance, 101);
                        base.write(asio::buffer(block_message("0x65", 'b', 'a')));
                        auto reconnected = http_acceptor_.accept();
+                       const auto nonce = Read(reconnected, "eth_getTransactionCount");
+                       EXPECT_EQ(nonce.at("params").as_array()[1], "0x65");
+                       Quote(binance, 102);
+                       Respond(reconnected, nonce, "0x7");
+                       Submission(reconnected, application, 7, 102, 2);
+                       Quote(binance, 103);
+                       base.write(asio::buffer(block_message("0x66", 'c', 'b')));
                        Reply(reconnected, "eth_getTransactionCount", "0x7");
-                       const auto receipt_request = Read(reconnected, "eth_getTransactionReceipt");
-                       EXPECT_EQ(receipt_request.at("params").as_array()[0].as_string(), first);
-                       Respond(reconnected, receipt_request, nullptr);
+                       Submission(reconnected, application, 7, 103, 3, false);
                        application.stop();
                        drain_until_peer_closed(reconnected);
                    });
     ASSERT_TRUE(application.pending_publication().has_value());
-    EXPECT_EQ(application.pending_publication()->attempts.front().transaction_hash, first);
+    const auto& attempts = application.pending_publication()->attempts;
+    ASSERT_EQ(attempts.size(), 3u);
+    EXPECT_EQ(attempts.front().transaction_hash, first);
+    EXPECT_EQ(attempts[1].fees.max_fee_per_gas, 2'200'000'000u);
+    EXPECT_EQ(attempts[1].fees.max_priority_fee_per_gas, 1'100'000u);
+    EXPECT_EQ(attempts[2].fees.max_fee_per_gas, 2'420'000'000u);
+    EXPECT_EQ(attempts[2].fees.max_priority_fee_per_gas, 1'210'000u);
     EXPECT_EQ(application.pending_publication()->nonce, 7u);
     EXPECT_NE(logs.str().find("Publication submission uncertain:"), std::string::npos);
+}
+
+TEST_F(ApplicationPublishing, EarlierAttemptWinsAfterReplacementAndDelayedReceipts)
+{
+    std::ostringstream logs;
+    Application application(publishing_options(), test_logger(logs));
+    WithPublishing(application,
+                   [&](ServerStream& binance, ServerStream& base, tcp::socket& socket) {
+                       VerifyPublisher(socket);
+                       Reply(socket, "eth_getTransactionCount", "0x7");
+                       const auto first = Submission(socket, application, 7, 100);
+                       Quote(binance, 101);
+                       base.write(asio::buffer(block_message("0x65", 'b', 'a')));
+                       Reply(socket, "eth_getTransactionCount", "0x7");
+                       const auto replacement = Submission(socket, application, 7, 101, 2);
+                       EXPECT_NE(first, replacement);
+
+                       base.write(asio::buffer(block_message("0x66", 'c', 'b')));
+                       Reply(socket, "eth_getTransactionCount", "0x8");
+                       ReplyReceipt(socket, replacement, nullptr);
+                       ReplyReceipt(socket, first, nullptr);
+                       // A consumed nonce alone must not trigger another submission.
+                       base.write(asio::buffer(block_message("0x67", 'd', 'c')));
+                       Reply(socket, "eth_getTransactionCount", "0x8");
+                       ReplyReceipt(socket, replacement, nullptr);
+                       ReplyReceipt(socket, first, Receipt(first, true));
+                       Reply(socket, "eth_getTransactionCount", "0x8");
+                       Submission(socket, application, 8, 101, 1, false);
+                       application.stop();
+                       drain_until_peer_closed(socket);
+                   });
+    const auto& next = application.pending_publication();
+    ASSERT_TRUE(next.has_value());
+    ASSERT_EQ(next->attempts.size(), 1u);
+    EXPECT_EQ(next->attempts.front().fees.max_fee_per_gas, 2'000'000'000u);
+    EXPECT_EQ(next->attempts.front().fees.max_priority_fee_per_gas, 1'000'000u);
+    EXPECT_NE(logs.str().find("Publication awaiting receipt:"), std::string::npos);
+}
+
+TEST_F(ApplicationPublishing, NonceTooLowDuringReplacementStillConfirmsOriginal)
+{
+    std::ostringstream logs;
+    Application application(publishing_options(), test_logger(logs));
+    WithPublishing(application,
+                   [&](ServerStream& binance, ServerStream& base, tcp::socket& socket) {
+                       VerifyPublisher(socket);
+                       Reply(socket, "eth_getTransactionCount", "0x7");
+                       const auto first = Submission(socket, application, 7, 100);
+                       Quote(binance, 101);
+                       base.write(asio::buffer(block_message("0x65", 'b', 'a')));
+                       Reply(socket, "eth_getTransactionCount", "0x7");
+                       RejectSubmission(socket, "nonce too low: next nonce 8, tx nonce 7");
+                       base.write(asio::buffer(block_message("0x66", 'c', 'b')));
+                       Reply(socket, "eth_getTransactionCount", "0x8");
+                       Reply(socket, "eth_getTransactionReceipt", nullptr);
+                       ReplyReceipt(socket, first, Receipt(first, true));
+                       Reply(socket, "eth_getTransactionCount", "0x8");
+                       Submission(socket, application, 8, 101, 1, false);
+                       application.stop();
+                       drain_until_peer_closed(socket);
+                   });
+    EXPECT_NE(logs.str().find("Replacement rejected:"), std::string::npos);
+    EXPECT_NE(logs.str().find("Publication included: block=102 nonce=7"), std::string::npos);
+}
+
+TEST_F(ApplicationPublishing, FeeCapPreventsReplacementButAllowsConfirmation)
+{
+    std::ostringstream logs;
+    auto options = publishing_options();
+    ASSERT_TRUE(options.publication.has_value());
+    options.publication->replacement_fee_cap_per_gas = 2'199'999'999;
+    std::promise<void> skipped;
+    auto notification = skipped.get_future();
+    auto logger = test_logger(logs);
+    logger->sinks().push_back(std::make_shared<MessageObserver>([&](std::string_view message) {
+        if (message.find("reason=fee cap") != std::string_view::npos) {
+            skipped.set_value();
+        }
+    }));
+    Application application(std::move(options), logger);
+    WithPublishing(application,
+                   [&](ServerStream& binance, ServerStream& base, tcp::socket& socket) {
+                       VerifyPublisher(socket);
+                       Reply(socket, "eth_getTransactionCount", "0x7");
+                       const auto first = Submission(socket, application, 7, 100);
+                       Quote(binance, 101);
+                       base.write(asio::buffer(block_message("0x65", 'b', 'a')));
+                       Reply(socket, "eth_getTransactionCount", "0x7");
+                       await_publication(notification, application);
+                       base.write(asio::buffer(block_message("0x66", 'c', 'b')));
+                       Reply(socket, "eth_getTransactionCount", "0x8");
+                       ReplyReceipt(socket, first, Receipt(first, true));
+                       Reply(socket, "eth_getTransactionCount", "0x8");
+                       Submission(socket, application, 8, 101, 1, false);
+                       application.stop();
+                       drain_until_peer_closed(socket);
+                   });
 }
 
 TEST_F(ApplicationPublishing, RevertedReceiptStopsWithoutAdvancingNonce)
@@ -953,14 +1077,7 @@ TEST_F(ApplicationPublishing, NodeRejectionStopsAndRetainsTheAttempt)
         [&](ServerStream&, ServerStream&, tcp::socket& socket) {
             VerifyPublisher(socket);
             Reply(socket, "eth_getTransactionCount", "0x7");
-            const auto request = Read(socket, "eth_sendRawTransaction");
-            http::response<http::string_body> response{http::status::ok, 11};
-            response.body() = boost::json::serialize(boost::json::object{
-                {"jsonrpc", "2.0"},
-                {"id", request.at("id")},
-                {"error", boost::json::object{{"code", -32000}, {"message", "nonce too low"}}}});
-            response.prepare_payload();
-            http::write(socket, response);
+            RejectSubmission(socket, "nonce too low");
             drain_until_peer_closed(socket);
         },
         EXIT_FAILURE);

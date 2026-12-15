@@ -520,12 +520,29 @@ TEST_F(ConfigFile, PublicationIsExplicitAndDoesNotReadThePrivateKey)
     EXPECT_EQ(options->chain_id, 31337u);
     EXPECT_EQ(options->private_key_env, "MM_TEST_UNSET_KEY");
     EXPECT_EQ(options->max_quote_age, 5s);
+    EXPECT_EQ(options->max_replacements, 3u);
     for (const auto& entry : document.at("publication").as_object()) {
         auto missing = document;
         missing.at("publication").as_object().erase(entry.key());
         ExpectInvalid(missing, "/publication/" + std::string(entry.key()));
     }
+    auto& publication = document.at("publication").as_object();
+    publication["max_replacements"] = 0;
+    publication["replacement_fee_cap_per_gas"] = 2500000000ULL;
+    Write(json::serialize(document));
+    const auto limited = config::load(path_).publication;
+    ASSERT_TRUE(limited.has_value());
+    EXPECT_EQ(limited->max_replacements, 0u);
+    EXPECT_EQ(limited->replacement_fee_cap_per_gas, 2500000000ULL);
+    for (const json::value& value : {json::value(-1), json::value(false), json::value(1.5)}) {
+        auto invalid = document;
+        invalid.at("publication").as_object()["max_replacements"] = value;
+        ExpectInvalid(invalid, "/publication/max_replacements");
+    }
     auto invalid = document;
+    invalid.at("publication").as_object()["replacement_fee_cap_per_gas"] = 1999999999;
+    ExpectInvalid(invalid, "/publication/replacement_fee_cap_per_gas");
+    invalid = document;
     invalid.at("publication").as_object()["max_priority_fee_per_gas"] = 2000000001;
     ExpectInvalid(invalid, "/publication");
     invalid = document;

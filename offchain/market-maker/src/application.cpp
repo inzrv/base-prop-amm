@@ -12,6 +12,7 @@
 
 #include <csignal>
 #include <cstdlib>
+#include <ranges>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -260,12 +261,12 @@ asio::awaitable<void> Application::process_publication(evm::BlockHeader block,
         }
         logger_->debug("Account nonce: block={} hash={} address={} nonce={}", block.number,
                        block.hash, *publication_.account_address, nonce);
+        if (publication_.options) {
+            co_await publish_price(std::move(block), nonce, *publication_.options);
+            co_return;
+        }
     }
 
-    if (publication_.options) {
-        co_await publish_price(std::move(block), *publication_.options);
-        co_return;
-    }
     if (!quote.has_value()) {
         logger_->debug("Publication skipped: block={} hash={} reason=no quote", block.number,
                        block.hash);
@@ -308,28 +309,22 @@ asio::awaitable<void> Application::verify_publisher(const publication::Options& 
                   options.contract_address, publication_.signer->address(), options.symbol);
 }
 
-asio::awaitable<void> Application::publish_price(evm::BlockHeader block,
-                                                 const publication::Options& options)
+asio::awaitable<std::optional<std::uint64_t>>
+Application::find_confirmed_update(const evm::BlockHeader& block,
+                                   const publication::PendingPublication& pending)
 {
-    if (!publication_.verified) {
-        co_await verify_publisher(options);
-    }
-    if (state_ != State::running) {
-        co_return;
-    }
-    // Reconcile even while the quote feed is unavailable. Do not send another
-    // transaction until this nonce is known to have been mined successfully.
-    if (publication_.pending) {
-        const auto& attempt = publication_.pending->attempts.back();
+    // An earlier attempt can win the race even after a replacement was accepted.
+    for (const auto& attempt : std::views::reverse(pending.attempts)) {
         const auto receipt =
             co_await base_.gateway.get_transaction_receipt(attempt.transaction_hash);
         if (state_ != State::running) {
-            co_return;
+            co_return std::nullopt;
         }
-        if (!receipt || receipt->block_number > block.number) {
-            logger_->debug("Publication pending: block={} nonce={} tx={}", block.number,
-                           publication_.pending->nonce, attempt.transaction_hash);
-            co_return;
+        if (!receipt) {
+            continue;
+        }
+        if (receipt->block_number > block.number) {
+            co_return std::nullopt;
         }
         if (receipt->block_number == block.number && receipt->block_hash != block.hash) {
             throw std::runtime_error("Publication receipt disagrees with the observed block");
@@ -340,24 +335,59 @@ asio::awaitable<void> Application::publish_price(evm::BlockHeader block,
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - attempt.submission_started_at);
         logger_->info("Publication included: block={} nonce={} tx={} update={} elapsed_ms={}",
-                      receipt->block_number, publication_.pending->nonce, attempt.transaction_hash,
+                      receipt->block_number, pending.nonce, attempt.transaction_hash,
                       attempt.source_quote.update_id, elapsed.count());
-        publication_.last_confirmed_update = attempt.source_quote.update_id;
+        co_return attempt.source_quote.update_id;
+    }
+    // The account nonce advanced but receipt indexing may lag behind the head.
+    logger_->warn("Publication awaiting receipt: block={} nonce={}", block.number, pending.nonce);
+    co_return std::nullopt;
+}
+
+asio::awaitable<void> Application::publish_price(evm::BlockHeader block, evm::Nonce block_nonce,
+                                                 const publication::Options& options)
+{
+    if (!publication_.verified) {
+        co_await verify_publisher(options);
+    }
+    if (state_ != State::running) {
+        co_return;
+    }
+
+    // The nonce at this exact head tells us whether any attempt could be included.
+    // Reconcile even without a quote, before allowing a new nonce.
+    const auto& pending = publication_.pending;
+    if (pending && block_nonce > pending->nonce) {
+        const auto confirmed = co_await find_confirmed_update(block, *pending);
+        if (!confirmed) {
+            co_return;
+        }
+        publication_.last_confirmed_update = confirmed;
         publication_.pending.reset();
     }
 
-    // Fetch the node's pending nonce, including the startup deployment transaction.
-    const auto nonce = co_await base_.gateway.get_transaction_count(publication_.signer->address());
+    auto nonce = block_nonce;
+    if (pending) {
+        const auto& last = pending->attempts.back();
+        logger_->debug("Publication pending: block={} nonce={} tx={}", block.number, pending->nonce,
+                       last.transaction_hash);
+        if (block_nonce != pending->nonce || block.number <= last.submitted_at_block) {
+            co_return;
+        }
+    } else {
+        nonce = co_await base_.gateway.get_transaction_count(publication_.signer->address());
+    }
     if (state_ != State::running || !base_.latest_block || base_.latest_block->hash != block.hash ||
         !binance_.latest_quote) {
         co_return;
     }
     // Take the quote after all RPC waits; an update or disconnect can happen in any of them.
-    const auto quote = *binance_.latest_quote;
+    const auto& quote = *binance_.latest_quote;
     if (quote.symbol != options.symbol) {
         throw std::runtime_error("Quote symbol does not match publication.symbol");
     }
-    if (publication_.last_confirmed_update == quote.update_id) {
+    if (publication_.last_confirmed_update &&
+        quote.update_id <= *publication_.last_confirmed_update) {
         logger_->debug("Publication skipped: block={} reason=quote already published",
                        block.number);
         co_return;
@@ -367,40 +397,79 @@ asio::awaitable<void> Application::publish_price(evm::BlockHeader block,
         logger_->debug("Publication skipped: block={} reason=stale quote", block.number);
         co_return;
     }
+    publication::Fees fees{options.max_fee_per_gas, options.max_priority_fee_per_gas};
+    if (pending) {
+        const auto& last = pending->attempts.back();
+        if (quote.update_id <= last.source_quote.update_id) {
+            co_return;
+        }
+        const auto replacements = pending->attempts.size() - 1;
+        if (replacements >= options.max_replacements) {
+            logger_->debug("Replacement skipped: nonce={} reason=replacement limit", nonce);
+            co_return;
+        }
+        const auto next =
+            publication::replacement_fees(last.fees, options.replacement_fee_cap_per_gas);
+        if (!next) {
+            logger_->debug("Replacement skipped: nonce={} reason=fee cap", nonce);
+            co_return;
+        }
+        fees = *next;
+    }
+    co_await submit_price(options, block.number, nonce, fees, quote);
+}
+
+asio::awaitable<void> Application::submit_price(const publication::Options& options,
+                                                evm::BlockNumber block, evm::Nonce nonce,
+                                                publication::Fees fees, QuoteUpdate quote)
+{
     const auto price = publication::prepare_price_update(quote);
-    const auto signed_transaction = publication_.signer->sign({
+    auto signed_transaction = publication_.signer->sign({
         .chain_id = options.chain_id,
         .nonce = nonce,
-        .max_priority_fee_per_gas = options.max_priority_fee_per_gas,
-        .max_fee_per_gas = options.max_fee_per_gas,
+        .max_priority_fee_per_gas = fees.max_priority_fee_per_gas,
+        .max_fee_per_gas = fees.max_fee_per_gas,
         .gas_limit = options.gas_limit,
         .call = {options.contract_address, price.calldata},
     });
-    publication_.pending = publication::PendingPublication{
-        .nonce = nonce,
-        .attempts = {{.transaction_hash = signed_transaction.hash,
-                      .signed_transaction = signed_transaction.raw,
-                      .source_quote = quote,
-                      .submission_started_at = std::chrono::steady_clock::now()}},
-    };
+    const bool replacing = publication_.pending.has_value();
+    if (!replacing) {
+        publication_.pending = publication::PendingPublication{nonce, {}};
+    }
+    auto& attempts = publication_.pending.value().attempts;
+    attempts.push_back({.transaction_hash = std::move(signed_transaction.hash),
+                        .signed_transaction = std::move(signed_transaction.raw),
+                        .source_quote = std::move(quote),
+                        .fees = fees,
+                        .submitted_at_block = block,
+                        .submission_started_at = std::chrono::steady_clock::now()});
+    const auto& attempt = attempts.back();
     const auto age = std::chrono::duration_cast<std::chrono::microseconds>(
-        publication_.pending->attempts.back().submission_started_at - quote.received_at);
+        attempt.submission_started_at - attempt.source_quote.received_at);
     logger_->info(
-        "Publication submitting: block={} nonce={} tx={} update={} price={} quote_age_us={}",
-        block.number, nonce, signed_transaction.hash, quote.update_id, price.scaled_price,
-        age.count());
+        "Publication submitting: block={} nonce={} tx={} update={} price={} quote_age_us={} "
+        "attempt={} max_fee_per_gas={} max_priority_fee_per_gas={}",
+        block, nonce, attempt.transaction_hash, attempt.source_quote.update_id, price.scaled_price,
+        age.count(), attempts.size(), fees.max_fee_per_gas, fees.max_priority_fee_per_gas);
     try {
-        const auto hash = co_await base_.gateway.send_raw_transaction(signed_transaction.raw);
-        if (hash != signed_transaction.hash) {
+        const auto hash = co_await base_.gateway.send_raw_transaction(attempt.signed_transaction);
+        if (hash != attempt.transaction_hash) {
             throw std::runtime_error("Submission returned an unexpected transaction hash");
         }
         logger_->info("Publication accepted: nonce={} tx={}", nonce, hash);
+    } catch (const chains::base::RpcError& error) {
+        if (!replacing || (!error.message().starts_with("nonce too low") &&
+                           !error.message().starts_with("replacement transaction underpriced"))) {
+            throw;
+        }
+        // A previous attempt can still be in the pool or already included.
+        logger_->warn("Replacement rejected: nonce={} tx={} error={}", nonce,
+                      attempt.transaction_hash, error.what());
     } catch (const boost::system::system_error& error) {
         if (state_ == State::running) {
-            // Acceptance is unknown. Reconnect for receipt reads on the next head;
-            // retain the exact bytes/hash and never advance or resend this nonce here.
+            // Acceptance is unknown. Keep every hash and reconcile on the next head.
             logger_->warn("Publication submission uncertain: nonce={} tx={} error={}", nonce,
-                          signed_transaction.hash, error.what());
+                          attempt.transaction_hash, error.what());
         }
     }
 }
