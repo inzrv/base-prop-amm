@@ -5,8 +5,8 @@ from pathlib import Path
 import sys
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "support"))
-from publication import INITIAL_FEES, PublicationTest, main
+sys.path.insert(0, str(HERE.parent))
+from support.publication import INITIAL_FEES, PublicationTest, main
 
 
 def scenario(test: PublicationTest):
@@ -19,7 +19,7 @@ def scenario(test: PublicationTest):
     raw = test.mine_without(original)
     number = int(test.rpc.call("eth_blockNumber"), 16)
     pending = f"Publication pending: block={number} nonce={nonce} tx={original}"
-    test.wait("original still pending", lambda: pending in test.logs())
+    test.mm.wait("original still pending", lambda: pending in test.mm.logs())
     test.check_submissions()
 
     # Two updates in the same block should produce one replacement for the latest.

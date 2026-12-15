@@ -47,8 +47,8 @@ This is Anvil's public development key. MM derives its address and checks chain 
 `null`; if supplied, it must match the key. Use one MM instance and an account with
 no outstanding transactions; do not share that account with another sender.
 Publication needs new heads. Idle Anvil does not produce periodic blocks; mine a
-block after a quote arrives, or enable interval mining. Both integration tests
-control block production themselves.
+block after a quote arrives, or enable interval mining. Each
+[integration test](../../../tests/README.md) mines blocks on its own Anvil instance.
 
 ## Transaction lifecycle
 

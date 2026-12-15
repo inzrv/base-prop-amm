@@ -5,8 +5,8 @@ from pathlib import Path
 import sys
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "support"))
-from publication import INITIAL_FEES, PublicationTest, main
+sys.path.insert(0, str(HERE.parent))
+from support.publication import INITIAL_FEES, PublicationTest, main
 
 
 def scenario(test: PublicationTest):
@@ -34,11 +34,15 @@ def scenario(test: PublicationTest):
         if (number != int(previous["number"], 16) + 1 or block["parentHash"] != previous["hash"]):
             raise RuntimeError("Anvil advanced outside the test during delayed inclusion")
         pending = f"Publication pending: block={number} nonce={nonce} tx={winner}"
+
         # Wait after each head so coalescing cannot hide an unprocessed block.
-        test.wait(f"pending publication at block {number}", lambda: pending in test.logs()
-                  and test.logs().count("reason=replacement limit") == len(waiting) + 1)
+        def at_limit():
+            logs = test.mm.logs()
+            return pending in logs and logs.count("reason=replacement limit") == len(waiting) + 1
+
+        test.mm.wait(f"pending publication at block {number}", at_limit)
         test.check_submissions()
-        if "Publication included:" in test.logs():
+        if "Publication included:" in test.mm.logs():
             raise RuntimeError("MM confirmed a transaction before inclusion")
         waiting.append({"number": number, "hash": block["hash"], "pending_nonce": nonce,
                         "pending_hash": winner, "quote_update": update})

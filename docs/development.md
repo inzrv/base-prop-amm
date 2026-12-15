@@ -2,7 +2,7 @@
 
 Requires Docker with Compose. VS Code integration uses the Dev Containers extension.
 The `dev` service runs Debian as user `dev` and includes GCC, CMake, Ninja,
-Boost headers, OpenSSL, spdlog, and GoogleTest.
+Boost headers, OpenSSL, spdlog, GoogleTest, Python 3 and Foundry.
 
 ## Run
 
@@ -28,11 +28,17 @@ From the repository root inside `dev`:
 ./build/market-maker/market-maker
 ```
 
+## Integration tests
+
+Run `./tests/run-all.sh` inside `dev`. Each [scenario](../tests/README.md)
+starts a private Anvil and MM. To run just the tests from the host, use
+`docker compose run --rm --build dev ./tests/run-all.sh`.
+
 ## Local Base fork
 
-`Dockerfile.anvil` installs Foundry v1.10.0 from official Linux release archives,
-verifies their SHA-256 checksums for ARM64/AMD64, and checks all three tool versions.
-It also prepares the writable artifact directory. Anvil forks the latest Base
+The `dev` and `anvil` targets in `Dockerfile` share Foundry v1.10.0. The build
+checks the official ARM64 or AMD64 archive's SHA-256 and all three tool versions.
+The Compose `anvil` service forks the latest Base
 mainnet block at startup through `https://mainnet.base.org`. Transactions and
 deployed contracts affect only the local fork. Restarting Anvil discards local changes.
 
@@ -40,7 +46,6 @@ Compose runs `scripts/anvil/start.sh` inside `anvil` and supplies `BASE_RPC_URL`
 It also compiles and deploys `PriceFeed`; health checks require successful deployment.
 The address and transaction hash are saved in `build/anvil/price-feed.json`, shared
 with `dev`. See [contracts](../contracts/README.md) for the interface and test commands.
-The `dev` container only connects to its RPC; it does not include the Anvil binary.
 
 | Client | RPC URL |
 | --- | --- |

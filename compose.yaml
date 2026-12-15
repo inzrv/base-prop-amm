@@ -2,7 +2,7 @@ services:
   dev:
     build:
       context: .
-      dockerfile: Dockerfile
+      target: dev
       args:
         DEV_UID: ${DEV_UID:-1000}
         DEV_GID: ${DEV_GID:-1000}
@@ -29,7 +29,7 @@ services:
   anvil:
     build:
       context: .
-      dockerfile: Dockerfile.anvil
+      target: anvil
     init: true
     entrypoint: ["sh", "/workspace/base-prop-amm/scripts/anvil/start.sh"]
     environment:
