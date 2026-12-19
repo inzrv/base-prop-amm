@@ -68,7 +68,7 @@ Application::Application(ApplicationOptions options, std::shared_ptr<spdlog::log
           .account_address = std::move(options.base_account_address),
           .options = std::move(options.publication),
           .signer = nullptr,
-          .last_confirmed_update = std::nullopt,
+          .last_processed_update = std::nullopt,
           .wakeup = asio::steady_timer(io_, asio::steady_timer::time_point::max()),
           .next_block = std::nullopt,
           .pending = std::nullopt,
@@ -294,7 +294,7 @@ asio::awaitable<void> Application::verify_publisher(const publication::Options& 
         co_return;
     }
     if (publisher != "0x" + std::string(24, '0') + publication_.signer->address().substr(2)) {
-        throw std::runtime_error("PriceFeed publisher does not match the transaction signer");
+        throw std::runtime_error("Contract publisher does not match the transaction signer");
     }
     auto decimals = co_await base_.gateway.call(
         {options.contract_address, evm::keccak256("DECIMALS()").substr(0, 10)});
@@ -302,7 +302,16 @@ asio::awaitable<void> Application::verify_publisher(const publication::Options& 
         co_return;
     }
     if (decimals != "0x" + std::string(63, '0') + "8") {
-        throw std::runtime_error("PriceFeed must use 8 decimals");
+        throw std::runtime_error("Publication contract must use 8 decimals");
+    }
+    if (options.pool) {
+        const auto current = co_await base_.gateway.call(
+            {options.contract_address, evm::keccak256("quote()").substr(0, 10)});
+        if (state_ != State::running) {
+            co_return;
+        }
+        // A restart must not replenish the volume of an already published quote.
+        publication_.last_processed_update = publication::pool_quote_id(current);
     }
     publication_.verified = true;
     logger_->info("Publisher ready: chain={} contract={} address={} symbol={}", chain_id,
@@ -310,8 +319,8 @@ asio::awaitable<void> Application::verify_publisher(const publication::Options& 
 }
 
 asio::awaitable<std::optional<std::uint64_t>>
-Application::find_confirmed_update(const evm::BlockHeader& block,
-                                   const publication::PendingPublication& pending)
+Application::find_mined_update(const evm::BlockHeader& block,
+                               const publication::PendingPublication& pending)
 {
     // An earlier attempt can win the race even after a replacement was accepted.
     for (const auto& attempt : std::views::reverse(pending.attempts)) {
@@ -330,6 +339,28 @@ Application::find_confirmed_update(const evm::BlockHeader& block,
             throw std::runtime_error("Publication receipt disagrees with the observed block");
         }
         if (!receipt->succeeded) {
+            // The receipt can arrive after its head, or the loop may have skipped that head.
+            // Only the inclusion block can establish that the deadline had already passed.
+            if (attempt.valid_until && block.timestamp >= *attempt.valid_until) {
+                auto included_at = block.timestamp;
+                if (receipt->block_number != block.number) {
+                    included_at = co_await base_.gateway.block_timestamp(receipt->block_hash);
+                    if (state_ != State::running) {
+                        co_return std::nullopt;
+                    }
+                }
+                if (included_at >= *attempt.valid_until) {
+                    logger_->warn(
+                        "Publication reverted after expiry: block={} nonce={} tx={} update={}",
+                        receipt->block_number, pending.nonce, attempt.transaction_hash,
+                        attempt.source_quote.update_id);
+                    co_return attempt.source_quote.update_id;
+                }
+            }
+            if (attempt.valid_until) {
+                throw std::runtime_error("FixedPricePool transaction reverted: " +
+                                         attempt.transaction_hash);
+            }
             throw std::runtime_error("PriceFeed transaction reverted: " + attempt.transaction_hash);
         }
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -358,11 +389,11 @@ asio::awaitable<void> Application::publish_price(evm::BlockHeader block, evm::No
     // Reconcile even without a quote, before allowing a new nonce.
     const auto& pending = publication_.pending;
     if (pending && block_nonce > pending->nonce) {
-        const auto confirmed = co_await find_confirmed_update(block, *pending);
-        if (!confirmed) {
+        const auto mined = co_await find_mined_update(block, *pending);
+        if (!mined) {
             co_return;
         }
-        publication_.last_confirmed_update = confirmed;
+        publication_.last_processed_update = mined;
         publication_.pending.reset();
     }
 
@@ -386,10 +417,10 @@ asio::awaitable<void> Application::publish_price(evm::BlockHeader block, evm::No
     if (quote.symbol != options.symbol) {
         throw std::runtime_error("Quote symbol does not match publication.symbol");
     }
-    if (publication_.last_confirmed_update &&
-        quote.update_id <= *publication_.last_confirmed_update) {
-        logger_->debug("Publication skipped: block={} reason=quote already published",
-                       block.number);
+    if (publication_.last_processed_update &&
+        quote.update_id <= *publication_.last_processed_update) {
+        logger_->debug("Publication skipped: block={} reason=quote already {}", block.number,
+                       options.pool ? "processed" : "published");
         co_return;
     }
     const auto now = std::chrono::steady_clock::now();
@@ -416,21 +447,40 @@ asio::awaitable<void> Application::publish_price(evm::BlockHeader block, evm::No
         }
         fees = *next;
     }
-    co_await submit_price(options, block.number, nonce, fees, quote);
+    co_await submit_price(options, std::move(block), nonce, fees, quote);
 }
 
 asio::awaitable<void> Application::submit_price(const publication::Options& options,
-                                                evm::BlockNumber block, evm::Nonce nonce,
+                                                evm::BlockHeader block, evm::Nonce nonce,
                                                 publication::Fees fees, QuoteUpdate quote)
 {
-    const auto price = publication::prepare_price_update(quote);
+    evm::HexData calldata;
+    std::string price_fields;
+    std::optional<std::uint64_t> valid_until;
+    if (options.pool) {
+        valid_until =
+            publication::pool_deadline(block.timestamp, options.pool->ttl,
+                                       std::chrono::steady_clock::now() - quote.received_at);
+        if (!valid_until) {
+            logger_->debug("Publication skipped: block={} reason=quote expired", block.number);
+            co_return;
+        }
+        auto update = publication::prepare_pool_update(quote, *options.pool, *valid_until);
+        price_fields = "bid=" + update.scaled_bid + " ask=" + update.scaled_ask +
+                       " valid_until=" + std::to_string(*valid_until);
+        calldata = std::move(update.calldata);
+    } else {
+        auto update = publication::prepare_price_update(quote);
+        price_fields = "price=" + update.scaled_price;
+        calldata = std::move(update.calldata);
+    }
     auto signed_transaction = publication_.signer->sign({
         .chain_id = options.chain_id,
         .nonce = nonce,
         .max_priority_fee_per_gas = fees.max_priority_fee_per_gas,
         .max_fee_per_gas = fees.max_fee_per_gas,
         .gas_limit = options.gas_limit,
-        .call = {options.contract_address, price.calldata},
+        .call = {options.contract_address, std::move(calldata)},
     });
     const bool replacing = publication_.pending.has_value();
     if (!replacing) {
@@ -441,16 +491,17 @@ asio::awaitable<void> Application::submit_price(const publication::Options& opti
                         .signed_transaction = std::move(signed_transaction.raw),
                         .source_quote = std::move(quote),
                         .fees = fees,
-                        .submitted_at_block = block,
+                        .submitted_at_block = block.number,
+                        .valid_until = valid_until,
                         .submission_started_at = std::chrono::steady_clock::now()});
     const auto& attempt = attempts.back();
     const auto age = std::chrono::duration_cast<std::chrono::microseconds>(
         attempt.submission_started_at - attempt.source_quote.received_at);
-    logger_->info(
-        "Publication submitting: block={} nonce={} tx={} update={} price={} quote_age_us={} "
-        "attempt={} max_fee_per_gas={} max_priority_fee_per_gas={}",
-        block, nonce, attempt.transaction_hash, attempt.source_quote.update_id, price.scaled_price,
-        age.count(), attempts.size(), fees.max_fee_per_gas, fees.max_priority_fee_per_gas);
+    logger_->info("Publication submitting: block={} nonce={} tx={} update={} {} quote_age_us={} "
+                  "attempt={} max_fee_per_gas={} max_priority_fee_per_gas={}",
+                  block.number, nonce, attempt.transaction_hash, attempt.source_quote.update_id,
+                  price_fields, age.count(), attempts.size(), fees.max_fee_per_gas,
+                  fees.max_priority_fee_per_gas);
     try {
         const auto hash = co_await base_.gateway.send_raw_transaction(attempt.signed_transaction);
         if (hash != attempt.transaction_hash) {

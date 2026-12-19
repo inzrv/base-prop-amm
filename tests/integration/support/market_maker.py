@@ -40,6 +40,8 @@ def start(env, binance_port, *, address=None, publication=None):
         config["base"][transport].update(host="127.0.0.1", port=env.rpc.port, target="/", tls=False)
     config["binance"]["websocket"].update(host="127.0.0.1", port=binance_port, tls=False,
                                           idle_timeout_ms=60000)
+    if publication:
+        config["binance"]["websocket"]["target"] = f"/ws/{publication['symbol'].lower()}@bookTicker"
     config["publication"] = publication
     config_path.write_text(json.dumps(config, indent=2) + "\n")
     environment = os.environ.copy()

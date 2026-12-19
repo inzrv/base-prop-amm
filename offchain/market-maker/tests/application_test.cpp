@@ -1,4 +1,6 @@
 #include "application.hpp"
+#include "evm/encoding.hpp"
+#include "evm/transaction.hpp"
 #include "support/loopback.hpp"
 #include "support/network.hpp"
 
@@ -104,10 +106,10 @@ ApplicationOptions test_options(const std::string& port)
     return options;
 }
 
-void accept_feed(ServerStream& stream)
+void accept_feed(ServerStream& stream, std::string_view target = "/ws/ethusdt@bookTicker")
 {
     const auto request = read_request(stream.next_layer());
-    EXPECT_EQ(request.target(), "/ws/ethusdt@bookTicker");
+    EXPECT_EQ(request.target(), target);
     EXPECT_TRUE(websocket::is_upgrade(request));
     stream.accept(request);
 }
@@ -132,11 +134,12 @@ void accept_base_feed(ServerStream& stream, bool acknowledge = true)
     }
 }
 
-std::string block_message(const std::string& number, char hash, char parent)
+std::string block_message(const std::string& number, char hash, char parent,
+                          const std::string& timestamp = "0x64")
 {
     return R"({"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0xfeed","result":{"number":")" +
            number + R"(","hash":"0x)" + std::string(64, hash) + R"(","parentHash":"0x)" +
-           std::string(64, parent) + R"(","timestamp":"0x64"}}})";
+           std::string(64, parent) + R"(","timestamp":")" + timestamp + R"("}}})";
 }
 
 TEST(ApplicationLifecycle, StopBeforeRunPreventsStartupAndRunIsOneShot)
@@ -179,7 +182,7 @@ protected:
         WithServer(
             [&] {
                 ServerStream binance(acceptor_.accept());
-                accept_feed(binance);
+                accept_feed(binance, binance_target_);
                 ServerStream base(base_acceptor_.accept());
                 accept_base_feed(base);
                 server_action(binance, base);
@@ -189,6 +192,7 @@ protected:
 
     tcp::acceptor base_acceptor_{server_context_};
     std::string base_port_;
+    std::string binance_target_ = "/ws/ethusdt@bookTicker";
 };
 
 TEST_F(ApplicationLoopback, StoresQuoteOnRunThreadAndClearsItOnStop)
@@ -693,12 +697,14 @@ protected:
     ApplicationOptions publishing_options() const
     {
         auto result = options();
+        result.binance_endpoint.target = binance_target_;
         result.base_endpoint.port = http_port_;
         result.base_options.http_options.request_timeout = 2s;
         result.publication = market_maker::publication::Options{
             .contract_address = "0x1111111111111111111111111111111111111111",
             .chain_id = 31337,
             .private_key_env = "MM_TEST_PRIVATE_KEY",
+            .symbol = quote_symbol_,
         };
         return result;
     }
@@ -737,6 +743,7 @@ protected:
     void Quote(ServerStream& binance, std::uint64_t update)
     {
         auto quote = boost::json::parse(quote_message);
+        quote.as_object()["s"] = quote_symbol_;
         quote.as_object()["u"] = update;
         quote.as_object()["b"] = std::to_string(update);
         quote.as_object()["a"] = std::to_string(update + 2);
@@ -821,6 +828,7 @@ protected:
 
     tcp::acceptor http_acceptor_{server_context_};
     std::string http_port_;
+    std::string quote_symbol_ = "ETHUSDT";
     std::optional<std::string> previous_key_;
 };
 
@@ -1009,6 +1017,101 @@ TEST_F(ApplicationPublishing, RevertedReceiptStopsWithoutAdvancingNonce)
     EXPECT_EQ(application.pending_publication()->nonce, 7u);
     EXPECT_NE(logs.str().find("PriceFeed transaction reverted"), std::string::npos);
 }
+
+class PoolPublishing : public ApplicationPublishing {
+protected:
+    ApplicationOptions pool_options()
+    {
+        binance_target_ = "/ws/ethusdc@bookTicker";
+        quote_symbol_ = "ETHUSDC";
+        auto settings = publishing_options();
+        settings.publication.value().pool = market_maker::publication::PoolOptions{
+            .spread_bps = 10, .max_volume_weth = "1", .ttl = 10s};
+        return settings;
+    }
+
+    void VerifyPoolPublisher(tcp::socket& socket, std::uint64_t current_id)
+    {
+        VerifyPublisher(socket);
+        const auto call = Read(socket, "eth_call");
+        EXPECT_EQ(call.at("params").as_array()[0].as_object().at("data").as_string(),
+                  market_maker::evm::keccak256("quote()").substr(0, 10));
+        auto id = market_maker::evm::format_quantity_u64(current_id).substr(2);
+        id.insert(0, 64 - id.size(), '0');
+        Respond(socket, call, boost::json::value("0x" + id + std::string(4 * 64, '0')));
+    }
+};
+
+TEST_F(PoolPublishing, SkipsQuoteAlreadyStoredAtStartup)
+{
+    std::ostringstream logs;
+    std::promise<void> skipped;
+    auto notification = skipped.get_future();
+    auto logger = test_logger(logs);
+    logger->sinks().push_back(std::make_shared<MessageObserver>([&](std::string_view message) {
+        if (message.find("reason=quote already processed") != std::string_view::npos) {
+            skipped.set_value();
+        }
+    }));
+    Application application(pool_options(), logger);
+    WithPublishing(application,
+                   [&](ServerStream& binance, ServerStream& base, tcp::socket& socket) {
+                       VerifyPoolPublisher(socket, 100);
+                       Reply(socket, "eth_getTransactionCount", "0x7");
+                       await_publication(notification, application);
+                       Quote(binance, 101);
+                       base.write(asio::buffer(block_message("0x65", 'b', 'a')));
+                       Reply(socket, "eth_getTransactionCount", "0x7");
+                       Reply(socket, "eth_getTransactionCount", "0x7");
+                       Submission(socket, application, 7, 101, 1, false);
+                       application.stop();
+                       drain_until_peer_closed(socket);
+                   });
+}
+
+class DelayedPoolReceipt : public PoolPublishing, public testing::WithParamInterface<bool> {};
+
+TEST_P(DelayedPoolReceipt, ClassifiesRevertUsingInclusionTimeInsteadOfLatestHead)
+{
+    const bool expired_at_inclusion = GetParam();
+    std::ostringstream logs;
+    Application application(pool_options(), test_logger(logs));
+    WithPublishing(
+        application,
+        [&](ServerStream&, ServerStream& base, tcp::socket& socket) {
+            VerifyPoolPublisher(socket, 0);
+            Reply(socket, "eth_getTransactionCount", "0x7");
+            const auto hash = Submission(socket, application, 7, 100);
+
+            // The quote was sent at t=100. Only the later head (t=120) is guaranteed
+            // to be past its deadline when the indexed receipt becomes available.
+            const auto included_at = expired_at_inclusion ? "0x70" : "0x66";
+            base.write(asio::buffer(block_message("0x66", 'c', 'b', included_at)));
+            Reply(socket, "eth_getTransactionCount", "0x8");
+            ReplyReceipt(socket, hash, nullptr);
+            base.write(asio::buffer(block_message("0x67", 'd', 'c', "0x78")));
+            Reply(socket, "eth_getTransactionCount", "0x8");
+            ReplyReceipt(socket, hash, Receipt(hash, false));
+            const auto block = Read(socket, "eth_getBlockByHash");
+            const auto block_hash = "0x" + std::string(64, 'c');
+            EXPECT_EQ(block.at("params").as_array(), (boost::json::array{block_hash, false}));
+            Respond(socket, block,
+                    boost::json::object{{"hash", block_hash}, {"timestamp", included_at}});
+            if (expired_at_inclusion) {
+                const auto nonce = Read(socket, "eth_getTransactionCount");
+                EXPECT_EQ(nonce.at("params").as_array()[1], "pending");
+                application.stop();
+            }
+            drain_until_peer_closed(socket);
+        },
+        expired_at_inclusion ? EXIT_SUCCESS : EXIT_FAILURE);
+    EXPECT_EQ(application.pending_publication().has_value(), !expired_at_inclusion);
+    EXPECT_NE(logs.str().find(expired_at_inclusion ? "Publication reverted after expiry:"
+                                                   : "FixedPricePool transaction reverted"),
+              std::string::npos);
+}
+
+INSTANTIATE_TEST_SUITE_P(Expiry, DelayedPoolReceipt, testing::Bool());
 
 TEST_F(ApplicationPublishing, RejectsWrongChainBeforeAnySubmission)
 {

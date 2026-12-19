@@ -16,13 +16,14 @@ may download Solidity 0.8.30.
 
 The runner builds the market maker and contracts once, runs the scenarios
 sequentially in separate processes and reports any failures. A successful
-run ends with `Passed 3/3 integration scenarios`.
+run ends with `Passed 4/4 integration scenarios`.
 
 | Scenario | What it verifies |
 | --- | --- |
 | [Block delivery](anvil-market-maker.md) | Linked block headers, HTTP nonce queries and clean shutdown |
 | [Price publication](price-publication.md) | Fee increases, replacement limit, receipts, events and stored prices |
 | [Price replacement](price-replacement.md) | Recovery when the original transaction wins after a replacement |
+| [Fixed-price swaps](fixed-price-pool.md) | Token balances, bid and ask, shared volume, expiry and recovery after a late publication |
 
 To rerun one scenario with the existing build, use its launcher.
 
@@ -67,9 +68,10 @@ flowchart TB
     class B1,B2 exchange
 ```
 
-Each price test deploys a fresh [PriceFeed](../contracts/price-feed.md)
-and serves quotes over a local WebSocket. The block delivery test keeps
-Binance disconnected and disables publication.
+The publication and replacement tests deploy [PriceFeed](../contracts/price-feed.md).
+The swap test deploys [FixedPricePool](../contracts/fixed-price-pool.md) and
+two mock tokens. All three receive quotes over a local WebSocket. The block
+delivery test keeps Binance disconnected and disables publication.
 
 ## Fork a specific block
 

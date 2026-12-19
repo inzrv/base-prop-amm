@@ -1,7 +1,7 @@
 # Quick start
 
 Run the market maker on a local blockchain. The tests supply quotes, mine
-blocks and verify the price stored by the `PriceFeed` contract.
+blocks and verify price updates and WETH/USDC swaps with mock tokens.
 
 ## Prerequisites
 
@@ -24,13 +24,15 @@ a fresh Anvil node and market maker for each scenario.
 Look for this line at the end of the output.
 
 ```text
-Passed 3/3 integration scenarios
+Passed 4/4 integration scenarios
 ```
 
 The [block delivery test](../testing/anvil-market-maker.md) checks that the
 engine receives linked headers. The two price tests verify what happens when
 a transaction [waits for inclusion](../testing/price-publication.md) or
 [beats its own replacement](../testing/price-replacement.md).
+The [swap test](../testing/fixed-price-pool.md) checks fixed prices, volume
+limits and recovery from an expired publication.
 
 ## Inspect a run
 
@@ -66,7 +68,7 @@ Solidity compiler on the first contract build.
 | **C++20** | The market maker uses coroutines to process quotes and blocks on one thread. |
 | **Boost.Asio and Boost.Beast** | Handle asynchronous WebSocket streams and HTTP requests. |
 | **OpenSSL and libsecp256k1** | OpenSSL provides TLS. libsecp256k1 signs Ethereum transactions. |
-| **Solidity 0.8.30** | Implements the on-chain `PriceFeed` contract. |
+| **Solidity 0.8.30** | Implements `FixedPricePool` and `PriceFeed`. |
 | **Foundry · Anvil** | Runs a local blockchain where each test controls block production. |
 | **Foundry · Forge and Cast** | Forge builds and tests contracts. Cast queries the node and reads contract state. |
 | **GCC, CMake and Ninja** | Compile and link the engine and its tests. |

@@ -6,13 +6,14 @@ set -eu
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 deployment_dir="$repo_root/build/anvil"
-deployment_file="$deployment_dir/price-feed.json"
+feed_file="$deployment_dir/price-feed.json"
+pool_file="$deployment_dir/fixed-price-pool.json"
 rpc_port="${ANVIL_LISTEN_PORT:-8545}"
 rpc_url="http://127.0.0.1:$rpc_port"
 # Anvil's first unlocked development account; no private key is needed.
 publisher=0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
 
-set -- --host 0.0.0.0 --port "$rpc_port" \
+set -- --host "${ANVIL_LISTEN_HOST:-0.0.0.0}" --port "$rpc_port" \
     --fork-url "$BASE_RPC_URL" \
     --hardfork "${BASE_HARDFORK:-base:Denim}"
 
@@ -27,8 +28,8 @@ if [ -n "${BASE_FORK_BLOCK:-}" ]; then
 fi
 
 mkdir -p "$deployment_dir"
-# A previous process's deployment must not mark the new fork as ready.
-rm -f "$deployment_file" "$deployment_file.tmp"
+# A previous process's deployments must not mark the new fork as ready.
+rm -f "$feed_file" "$pool_file" "$feed_file.tmp" "$pool_file.tmp"
 
 anvil_pid=
 deploy_pid=
@@ -42,7 +43,7 @@ cleanup() {
         kill "$anvil_pid" 2>/dev/null || true
         wait "$anvil_pid" 2>/dev/null || true
     fi
-    rm -f "$deployment_file.tmp"
+    rm -f "$feed_file.tmp" "$pool_file.tmp"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -65,28 +66,34 @@ until cast block-number --rpc-url "$rpc_url" --rpc-timeout 1 >/dev/null 2>&1; do
     sleep 1
 done
 
-printf 'Deploying PriceFeed to local Anvil...\n'
-forge create --root "$repo_root/contracts" src/PriceFeed.sol:PriceFeed \
-    --rpc-url "$rpc_url" --unlocked --from "$publisher" \
-    --broadcast --timeout 60 --json > "$deployment_file.tmp" &
-deploy_pid=$!
-if wait "$deploy_pid"; then
-    deploy_pid=
-else
-    deploy_status=$?
-    deploy_pid=
-    printf 'PriceFeed deployment failed (exit %s):\n' "$deploy_status" >&2
-    # Forge writes JSON errors to stdout as well as deployment results.
-    cat "$deployment_file.tmp" >&2
-    exit "$deploy_status"
-fi
-if [ ! -s "$deployment_file.tmp" ]; then
-    echo "Forge completed without deployment metadata" >&2
-    exit 1
-fi
-mv "$deployment_file.tmp" "$deployment_file"
-printf 'PriceFeed deployment: %s\n' "$deployment_file"
-cat "$deployment_file"
-printf '\n'
+deploy() {
+    contract=$1
+    metadata=$2
+    printf 'Deploying %s to local Anvil...\n' "$contract"
+    forge create --root "$repo_root/contracts" "$contract" \
+        --rpc-url "$rpc_url" --unlocked --from "$publisher" \
+        --broadcast --timeout 60 --json > "$metadata.tmp" &
+    deploy_pid=$!
+    if wait "$deploy_pid"; then
+        deploy_pid=
+    else
+        deploy_status=$?
+        deploy_pid=
+        printf '%s deployment failed (exit %s)\n' "$contract" "$deploy_status" >&2
+        # Forge writes JSON errors to stdout as well as deployment results.
+        cat "$metadata.tmp" >&2
+        exit "$deploy_status"
+    fi
+    if [ ! -s "$metadata.tmp" ]; then
+        echo "Forge completed without deployment metadata" >&2
+        exit 1
+    fi
+    mv "$metadata.tmp" "$metadata"
+    printf 'Deployment metadata in %s\n' "$metadata"
+    cat "$metadata"
+    printf '\n'
+}
 
+deploy src/PriceFeed.sol:PriceFeed "$feed_file"
+deploy test/LocalPool.sol:LocalPool "$pool_file"
 wait "$anvil_pid"

@@ -2,7 +2,8 @@
 
 The C++20 market maker receives Binance Spot quotes and Base block headers.
 It can observe both feeds, check an account nonce on each processed block,
-or publish signed price updates to [PriceFeed](../contracts/price-feed.md).
+or publish signed updates to [FixedPricePool](../contracts/fixed-price-pool.md)
+or [PriceFeed](../contracts/price-feed.md).
 
 ## Build and run
 
@@ -36,6 +37,7 @@ to the working directory. To use a different file, pass its path explicitly.
 | `base` | HTTP endpoint for JSON-RPC, WebSocket endpoint for `newHeads` and reconnect settings. Both endpoints default to `anvil:8545`. |
 | `logging` | Log level, console output and file rotation. The default file is `logs/market-maker.log`. |
 | `publication` | Optional signing and fee settings. The default `null` disables transaction submission. |
+| `publication.pool` | Optional full spread, WETH volume limit and quote lifetime. Selects the pool instead of the reference feed. |
 
 With publication disabled, set `base.account_address` to read and log the
 account nonce over HTTP at each processed block number. This works even

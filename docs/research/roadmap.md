@@ -1,9 +1,8 @@
 # Roadmap
 
-The prototype covers price publication from a centralized exchange to a
-local Base chain. The default configuration observes live quotes and block
-headers without submitting transactions. The next design questions concern
-the quote model, pool inventory and swap execution.
+The prototype connects Binance Spot quotes to a single-provider WETH/USDC
+pool on Anvil. The default configuration observes live quotes and block
+headers without submitting transactions.
 
 ## Current implementation
 
@@ -13,17 +12,18 @@ the quote model, pool inventory and swap execution.
 - [x] EIP-1559 transaction signing
 - [x] Transaction replacement and receipt tracking
 - [x] On-chain price publication to `PriceFeed`
+- [x] Fixed-price WETH/USDC swaps with a shared volume limit and on-chain expiry
 - [x] Isolated Anvil integration tests
 - [ ] Inventory-aware pricing
-- [ ] AMM swap execution
 - [ ] Historical market replay
 - [ ] PnL and adverse selection analysis
 
 ## Known limitations
 
-- The engine tracks one pair and publishes a midpoint without inventory or spread adjustments.
-- Quote freshness is checked before submission. A pending update can land late,
-  and the stored price has no on-chain expiry.
+- The [pool](../contracts/fixed-price-pool.md) uses mock tokens on Anvil.
+  The spread and volume limit are fixed. Successive quotes can exhaust one reserve.
+- Each pool update has a deadline. The separate `PriceFeed` stores a reference
+  price indefinitely.
 - While an RPC request is in flight, the engine keeps only the newest block for the next decision.
 - Pending transactions are tracked in memory. Restart recovery, reorg handling
   and confirmation depth are still open.

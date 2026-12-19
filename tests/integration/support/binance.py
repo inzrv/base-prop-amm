@@ -11,7 +11,8 @@ import threading
 class QuoteFeed:
     """One local WebSocket connection, sending deterministic bookTicker messages."""
 
-    def __init__(self, timeout):
+    def __init__(self, timeout, symbol="ETHUSDT"):
+        self.symbol = symbol
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen(1)
@@ -75,7 +76,7 @@ class QuoteFeed:
     def send(self, update, bid, ask):
         if not self.connected.wait(self.timeout) or self.error or self.connection is None:
             raise RuntimeError(f"Quote feed did not connect: {self.error}")
-        payload = json.dumps({"u": update, "s": "ETHUSDT", "b": bid, "B": "1",
+        payload = json.dumps({"u": update, "s": self.symbol, "b": bid, "B": "1",
                               "a": ask, "A": "1"}, separators=(",", ":")).encode()
         header = bytes([0x81, len(payload)]) if len(payload) < 126 else b"\x81\x7e" + struct.pack(
             "!H", len(payload))

@@ -30,7 +30,7 @@ def positive_seconds(value):
 def arguments(description, *, configure=None):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--skip-build", action="store_true",
-                        help="reuse MM and any existing PriceFeed build")
+                        help="reuse MM and existing contract builds")
     parser.add_argument("--binary", type=Path, default=ROOT / "build/market-maker/market-maker")
     parser.add_argument("--config", type=Path, default=ROOT / "offchain/market-maker/config.json",
                         help="configuration template, never modified")
@@ -51,7 +51,7 @@ def arguments(description, *, configure=None):
     return args
 
 
-def prepare(args, *, price_feed):
+def prepare(args, *, with_contracts):
     if not shutil.which("anvil"):
         raise RuntimeError("Missing anvil. Rebuild the dev container.")
     # Concurrent launches may share compilers and artifacts, never a running node.
@@ -61,7 +61,7 @@ def prepare(args, *, price_feed):
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not args.skip_build:
             run_command([ROOT / "scripts/dev/build-market-maker.sh"])
-        if price_feed and (not args.skip_build or not contracts.PRICE_FEED.is_file()):
+        if with_contracts and (not args.skip_build or not contracts.built()):
             contracts.build()
     if not args.binary.is_file():
         raise RuntimeError(f"Missing market-maker executable: {args.binary}")
@@ -85,7 +85,7 @@ def interrupted(signum, _frame):
     raise KeyboardInterrupt(f"Interrupted by {signal.Signals(signum).name}")
 
 
-def run(name, args, scenario, *, price_feed=False):
+def run(name, args, scenario, *, with_contracts=False):
     signal.signal(signal.SIGINT, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
     started = time.monotonic()
@@ -96,7 +96,7 @@ def run(name, args, scenario, *, price_feed=False):
     try:
         parent.mkdir(parents=True, exist_ok=True)
         artifacts = Path(tempfile.mkdtemp(prefix="run-", dir=parent.resolve()))
-        prepare(args, price_feed=price_feed)
+        prepare(args, with_contracts=with_contracts)
         with tempfile.TemporaryDirectory(prefix=f"{name}-") as tmp:
             with anvil.start(args, Path(tmp), result["anvil"]) as rpc:
                 summary = scenario(Environment(args, rpc, Path(tmp), artifacts, result))

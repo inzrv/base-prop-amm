@@ -16,7 +16,9 @@ docker compose exec dev bash
 
 The `dev` service runs Debian as user `dev` with GCC, CMake, Ninja, Boost,
 OpenSSL, spdlog, GoogleTest, Python 3 and Foundry. The `anvil` service starts a
-fork and deploys [PriceFeed](../contracts/price-feed.md).
+fork and deploys [PriceFeed](../contracts/price-feed.md) and a funded
+[local pool](../contracts/fixed-price-pool.md#local-anvil-configuration).
+The deployment files are visible inside `dev` under `build/anvil/`.
 
 In VS Code, install the Dev Containers extension and select **Dev Containers:
 Reopen in Container**. After a Dockerfile change, select **Dev Containers:

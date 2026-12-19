@@ -83,7 +83,10 @@ services:
     healthcheck:
       test:
         - CMD-SHELL
-        - test -s /workspace/base-prop-amm/build/anvil/price-feed.json && cast block-number --rpc-url http://127.0.0.1:8545 --rpc-timeout 3
+        - >-
+          test -s /workspace/base-prop-amm/build/anvil/price-feed.json &&
+          test -s /workspace/base-prop-amm/build/anvil/fixed-price-pool.json &&
+          cast block-number --rpc-url http://127.0.0.1:8545 --rpc-timeout 3
       interval: 5s
       timeout: 5s
       retries: 12

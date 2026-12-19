@@ -1,5 +1,6 @@
-"""Shared assertions and setup for the PriceFeed integration scenarios."""
+"""Shared setup and assertions for publication and swap scenarios."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 import re
@@ -47,11 +48,13 @@ class PublicationTest:
                 SUBMITTED.findall(logs) != [tx for _, tx in expected]):
             raise RuntimeError("Unexpected MM submission or acceptance")
 
+    def wait_for_acceptance(self, index):
+        self.mm.wait(f"submission {index + 1}", lambda: len(ACCEPTED.findall(self.mm.logs())) > index)
+        return ACCEPTED.findall(self.mm.logs())[index][1]
+
     def expect_pending(self, nonce, price, fees=INITIAL_FEES):
         attempts = self.result.setdefault("attempts", [])
-        index = len(attempts)
-        self.mm.wait(f"submission {index + 1}", lambda: len(ACCEPTED.findall(self.mm.logs())) > index)
-        _, tx_hash = ACCEPTED.findall(self.mm.logs())[index]
+        tx_hash = self.wait_for_acceptance(len(attempts))
         if any(tx["hash"] == tx_hash for tx in attempts):
             raise RuntimeError(f"Duplicate transaction hash: {tx_hash}")
         tx = self.rpc.call("eth_getTransactionByHash", [tx_hash])
@@ -99,9 +102,7 @@ class PublicationTest:
             raise RuntimeError("Unexpected inclusion or state change while waiting")
         return raw
 
-    def expect_included(self, tx_hash, update):
-        attempt = next(tx for tx in self.result["attempts"] if tx["hash"] == tx_hash)
-        nonce, price = attempt["nonce"], attempt["price"]
+    def wait_for_confirmation(self, tx_hash, nonce, update):
         receipt = self.rpc.call("eth_getTransactionReceipt", [tx_hash])
         if not receipt or receipt["status"] != "0x1" or receipt["transactionHash"] != tx_hash:
             raise RuntimeError(f"Transaction did not succeed: {tx_hash}")
@@ -109,6 +110,12 @@ class PublicationTest:
         message = f"Publication included: block={number} nonce={nonce} tx={tx_hash} update={update} "
         self.mm.wait(f"MM confirmation of update {update} at nonce {nonce}",
                      lambda: message in self.mm.logs())
+        return receipt
+
+    def expect_included(self, tx_hash, update):
+        attempt = next(tx for tx in self.result["attempts"] if tx["hash"] == tx_hash)
+        nonce, price = attempt["nonce"], attempt["price"]
+        receipt = self.wait_for_confirmation(tx_hash, nonce, update)
         transactions = self.result.setdefault("transactions", [])
         previous = transactions[-1]["price"] if transactions else 0
         events = [event for event in receipt["logs"] if event["address"].lower() == self.contract]
@@ -130,23 +137,27 @@ class PublicationTest:
             raise RuntimeError("Unexpected transaction after the last receipt")
 
 
+@contextmanager
+def publication_session(env, contract, *, symbol="ETHUSDT", pool=None):
+    nonce = int(env.rpc.call("eth_getTransactionCount", [ADDRESS, "latest"]), 16)
+    env.result.update(contract_address=contract, initial_nonce=nonce)
+    publication = {
+        "contract_address": contract, "chain_id": env.rpc.chain_id,
+        "private_key_env": "MM_INTEGRATION_KEY", "symbol": symbol,
+        "gas_limit": 150000 if pool else 100000, "max_fee_per_gas": INITIAL_FEES[0],
+        "max_priority_fee_per_gas": INITIAL_FEES[1], "max_quote_age_ms": 60000,
+        "max_replacements": 3,
+    }
+    if pool:
+        publication["pool"] = pool
+    with QuoteFeed(env.args.timeout, symbol) as feed:
+        with env.market_maker(feed.port, publication=publication) as mm:
+            yield PublicationTest(env.rpc, mm, feed, env.result, contract, nonce)
+
+
 def main(name, description, scenario):
-    args = environment.arguments(description)
-
     def run(env):
-        contract = deploy_price_feed(env.rpc)
-        nonce = int(env.rpc.call("eth_getTransactionCount", [ADDRESS, "latest"]), 16)
-        env.result.update(contract_address=contract, initial_nonce=nonce)
-        publication = {
-            "contract_address": contract, "chain_id": env.rpc.chain_id,
-            "private_key_env": "MM_INTEGRATION_KEY", "symbol": "ETHUSDT",
-            "gas_limit": 100000, "max_fee_per_gas": INITIAL_FEES[0],
-            "max_priority_fee_per_gas": INITIAL_FEES[1], "max_quote_age_ms": 60000,
-            "max_replacements": 3,
-        }
-        with QuoteFeed(args.timeout) as feed:
-            with env.market_maker(feed.port, publication=publication) as mm:
-                test = PublicationTest(env.rpc, mm, feed, env.result, contract, nonce)
-                return scenario(test)
+        with publication_session(env, deploy_price_feed(env.rpc)) as test:
+            return scenario(test)
 
-    return environment.run(name, args, run, price_feed=True)
+    return environment.run(name, environment.arguments(description), run, with_contracts=True)

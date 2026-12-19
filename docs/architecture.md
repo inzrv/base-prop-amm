@@ -7,7 +7,8 @@ and submit just the latest one.
 ```mermaid
 flowchart TB
     subgraph Offchain["Off-chain"]
-        Binance["Binance Spot · ETH/USDT"]:::exchange
+        Binance["Binance Spot"]:::exchange
+        Trader["Trader"]:::exchange
         MM["C++20 market maker"]:::engine
         Node["Base RPC node"]:::rpc
 
@@ -15,15 +16,18 @@ flowchart TB
         MM -->|"HTTP · Signed transaction"| Node
         Node -->|"WS · New block headers"| MM
         Node -->|"HTTP · Nonce and receipts"| MM
+        Trader -->|"HTTP · Swap transaction"| Node
     end
 
     subgraph Onchain["On-chain · Base"]
-        Feed["PriceFeed contract"]:::contract
-        Event(["PriceUpdated event"]):::event
-        Feed -->|"Emits"| Event
+        Pool["FixedPricePool"]:::contract
+        Tokens["WETH and USDC"]:::event
+        Feed["PriceFeed"]:::contract
+        Pool -->|"Token transfers"| Tokens
     end
 
-    Node -->|"Transaction execution"| Feed
+    Node -->|"Update quote or swap"| Pool
+    Node -->|"Store midpoint"| Feed
 
     classDef exchange fill:#fff3cd,stroke:#d69e2e,color:#713f12
     classDef engine fill:#233f99,stroke:#1e3a8a,color:#ffffff
@@ -41,9 +45,9 @@ block headers over two WebSocket connections. Each new quote replaces the
 previous one. The engine computes the midpoint of the latest fresh quote it
 chooses to publish.
 
-For example, a bid of 2,999 USDT and an ask of 3,001 USDT give a midpoint of
-**3,000 USDT per ETH**. With eight decimal places, the integer sent to the
-contract is `300000000000`.
+For example, an ETH/USDC bid of 2,999 and an ask of 3,001 give a midpoint of
+**3,000 USDC per ETH**. With a total spread of 10 basis points, the engine
+quotes 2,998.50 to buy WETH and 3,001.50 to sell it.
 
 ## Transaction execution
 
@@ -52,27 +56,19 @@ signed transactions and read receipts. A successful RPC response means the
 node accepted the transaction. The engine checks subsequent blocks to learn
 which update reached the contract.
 
-When an update executes successfully, [PriceFeed](contracts/price-feed.md)
-stores the new price and emits `PriceUpdated` with the previous and new prices.
-In local development Anvil plays the role of the Base node.
+Anvil plays the role of the Base node in local development. Each engine
+instance publishes to one contract or runs in observation mode.
+
+| Target | On-chain behavior |
+| --- | --- |
+| [FixedPricePool](contracts/fixed-price-pool.md) | Stores both prices, a shared WETH limit and an expiry. Traders submit swaps directly to the pool. |
+| [PriceFeed](contracts/price-feed.md) | Stores the midpoint and emits `PriceUpdated` for publication experiments. |
 
 See the [event loop](engine/architecture.md) for scheduling and the
 [transaction lifecycle](engine/publication.md#transaction-lifecycle) for
 replacement and confirmation rules.
 
-## Proposed AMM design
-
-The current contract only stores a price. The following responsibilities
-describe the proposed swap system.
-
-| Component | Proposed responsibility |
-| --- | --- |
-| Contracts | Custody, balance accounting, swap execution, limits |
-| Market maker | Market data, pool state, pricing, publication decisions, transaction management |
-
 ## Open decisions
 
-- Production token pair, reference price source and inventory limits.
-- Quote model, spread, inventory adjustment.
-- On-chain versus off-chain calculations, parameter delivery and freshness checks.
-- Behavior under stale prices, failed updates, or depleted inventory.
+- How should the spread and trade limits change as inventory shifts?
+- How much quote lifetime is useful once inclusion delay and gas costs are measured?

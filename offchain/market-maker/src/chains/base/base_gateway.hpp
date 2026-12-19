@@ -49,6 +49,8 @@ public:
     // No automatic reconnect or retry, including after an ambiguous submission failure.
     // JSON-RPC node errors throw RpcError; malformed responses throw std::runtime_error.
     boost::asio::awaitable<evm::ChainId> chain_id() &;
+    // Returns the block's Unix timestamp in seconds. A missing block is an error.
+    boost::asio::awaitable<std::uint64_t> block_timestamp(evm::Hash hash) &;
     boost::asio::awaitable<evm::Nonce>
     get_transaction_count(evm::Address address, evm::BlockParameter block = "pending") &;
     boost::asio::awaitable<evm::HexData> call(evm::ContractCall request,

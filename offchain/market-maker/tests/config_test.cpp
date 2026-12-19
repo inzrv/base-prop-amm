@@ -497,6 +497,18 @@ TEST_F(ConfigFile, RejectsMalformedHostsAndTargets)
     }
 }
 
+json::object publication_config()
+{
+    return {{"contract_address", "0x1111111111111111111111111111111111111111"},
+            {"chain_id", 31337},
+            {"private_key_env", "MM_TEST_UNSET_KEY"},
+            {"symbol", "ETHUSDT"},
+            {"gas_limit", 100000},
+            {"max_fee_per_gas", 2000000000},
+            {"max_priority_fee_per_gas", 1000000},
+            {"max_quote_age_ms", 5000}};
+}
+
 TEST_F(ConfigFile, PublicationIsExplicitAndDoesNotReadThePrivateKey)
 {
     auto document = json::parse(valid_config);
@@ -505,15 +517,7 @@ TEST_F(ConfigFile, PublicationIsExplicitAndDoesNotReadThePrivateKey)
     document.as_object()["publication"] = nullptr;
     Write(json::serialize(document));
     EXPECT_FALSE(config::load(path_).publication.has_value());
-    document.as_object()["publication"] =
-        json::object{{"contract_address", "0x1111111111111111111111111111111111111111"},
-                     {"chain_id", 31337},
-                     {"private_key_env", "MM_TEST_UNSET_KEY"},
-                     {"symbol", "ETHUSDT"},
-                     {"gas_limit", 100000},
-                     {"max_fee_per_gas", 2000000000},
-                     {"max_priority_fee_per_gas", 1000000},
-                     {"max_quote_age_ms", 5000}};
+    document.as_object()["publication"] = publication_config();
     Write(json::serialize(document));
     const auto options = config::load(path_).publication;
     ASSERT_TRUE(options.has_value());
@@ -521,6 +525,7 @@ TEST_F(ConfigFile, PublicationIsExplicitAndDoesNotReadThePrivateKey)
     EXPECT_EQ(options->private_key_env, "MM_TEST_UNSET_KEY");
     EXPECT_EQ(options->max_quote_age, 5s);
     EXPECT_EQ(options->max_replacements, 3u);
+    EXPECT_FALSE(options->pool.has_value());
     for (const auto& entry : document.at("publication").as_object()) {
         auto missing = document;
         missing.at("publication").as_object().erase(entry.key());
@@ -551,6 +556,56 @@ TEST_F(ConfigFile, PublicationIsExplicitAndDoesNotReadThePrivateKey)
     invalid = std::move(document);
     invalid.at("publication").as_object()["private_key"] = "do-not-store-keys-in-json";
     ExpectInvalid(invalid, "/publication/private_key");
+}
+
+TEST_F(ConfigFile, RequiresExplicitPoolParametersAndTheMatchingSymbol)
+{
+    auto document = json::parse(valid_config);
+    document.as_object()["publication"] = publication_config();
+    auto& publication = document.at("publication").as_object();
+    publication["pool"] = json::object{
+        {"spread_bps", 10}, {"max_volume_weth", "0.250000000000000001"}, {"ttl_seconds", 15}};
+    ExpectInvalid(document, "/publication/symbol");
+    publication["symbol"] = "ETHUSDC";
+    Write(json::serialize(document));
+    const auto options = config::load(path_).publication;
+    ASSERT_TRUE(options.has_value());
+    ASSERT_TRUE(options->pool.has_value());
+    EXPECT_EQ(options->pool->spread_bps, 10u);
+    EXPECT_EQ(options->pool->max_volume_weth, "0.250000000000000001");
+    EXPECT_EQ(options->pool->ttl, 15s);
+
+    for (const auto* field : {"spread_bps", "max_volume_weth", "ttl_seconds"}) {
+        auto missing = document;
+        missing.at_pointer("/publication/pool").as_object().erase(field);
+        ExpectInvalid(missing, std::string("/publication/pool/") + field);
+    }
+    auto& pool = publication.at("pool").as_object();
+    pool["unexpected"] = 123;
+    ExpectInvalid(document, "/publication/pool/unexpected");
+    pool.erase("unexpected");
+    for (const auto* value : {"0", "10001", "1.5"}) {
+        pool["spread_bps"] = json::parse(value);
+        ExpectInvalid(document, "/publication/pool/spread_bps");
+    }
+    pool["spread_bps"] = 10000;
+    for (const auto* value : {"0", "86401", "false"}) {
+        pool["ttl_seconds"] = json::parse(value);
+        ExpectInvalid(document, "/publication/pool/ttl_seconds");
+    }
+    pool["ttl_seconds"] = 86400;
+    pool["max_volume_weth"] = 1;
+    ExpectInvalid(document, "/publication/pool/max_volume_weth");
+    for (const auto* value : {"", "0", "-1", "1.2.3", "1e2", ".1", "0.0000000000000000001",
+                              "340282366920938463463.374607431768211456"}) {
+        pool["max_volume_weth"] = value;
+        ExpectInvalid(document, "/publication/pool/max_volume_weth");
+    }
+    pool["max_volume_weth"] = "340282366920938463463.374607431768211455";
+    Write(json::serialize(document));
+    EXPECT_NO_THROW(config::load(path_));
+    publication["pool"] = nullptr;
+    ExpectInvalid(document, "/publication/pool");
 }
 
 } // namespace

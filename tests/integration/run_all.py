@@ -24,7 +24,7 @@ def main():
         launchers = sorted(Path(__file__).parent.glob("*/run.sh"))
         if not launchers:
             raise RuntimeError("No integration scenarios found")
-        environment.prepare(args, price_feed=True)
+        environment.prepare(args, with_contracts=True)
         failed = []
         for launcher in launchers:
             name = launcher.parent.name

@@ -5,6 +5,7 @@
 #include "fees.hpp"
 
 #include <chrono>
+#include <optional>
 #include <vector>
 
 namespace market_maker::publication {
@@ -17,6 +18,8 @@ struct TransactionAttempt {
     market_data::QuoteUpdate source_quote;
     Fees fees;
     evm::BlockNumber submitted_at_block = 0;
+    // Each replacement has its own deadline. A midpoint update never expires on chain.
+    std::optional<std::uint64_t> valid_until = std::nullopt;
     // The start of submission does not imply acceptance by the node.
     std::chrono::steady_clock::time_point submission_started_at;
 };

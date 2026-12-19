@@ -261,6 +261,21 @@ asio::awaitable<evm::ChainId> BaseGateway::chain_id() &
     co_return evm::parse_quantity_u64(text(result));
 }
 
+asio::awaitable<std::uint64_t> BaseGateway::block_timestamp(evm::Hash hash) &
+{
+    hash = evm::normalize_hash(std::move(hash));
+    json::array params{hash, false};
+    const auto result = co_await rpc("eth_getBlockByHash", std::move(params));
+    if (!result.is_object()) {
+        throw std::runtime_error("Expected a Base block object for " + hash);
+    }
+    const auto& block = result.as_object();
+    if (evm::normalize_hash(text(field(block, "hash"))) != hash) {
+        throw std::runtime_error("Base block hash does not match the requested hash");
+    }
+    co_return evm::parse_quantity_u64(text(field(block, "timestamp")));
+}
+
 asio::awaitable<evm::Nonce> BaseGateway::get_transaction_count(evm::Address address,
                                                                evm::BlockParameter block) &
 {

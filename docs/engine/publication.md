@@ -1,6 +1,11 @@
 # Price publication
 
-The engine publishes the midpoint of the latest fresh quote through
+Set `publication.pool` to publish an executable ETH/USDC bid and ask to
+[FixedPricePool](../contracts/fixed-price-pool.md#local-anvil-configuration).
+The pool checks volume and expiry on-chain. Both publication modes use the
+same transaction lifecycle.
+
+Without `publication.pool`, the engine publishes the midpoint through
 [`PriceFeed.updatePrice(uint256)`](../contracts/price-feed.md). It uses exact
 decimal arithmetic and rounds down to the contract's eight decimal places.
 
@@ -73,7 +78,8 @@ MM_PRIVATE_KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff8
 The engine derives the signer address from the key. If you set
 `base.account_address`, it must match the signer. You can leave it `null`.
 Before the first submission, the engine verifies the chain ID, `publisher()`
-and `DECIMALS()`.
+and `DECIMALS()`. For a pool it also reads `quote()` to skip IDs already
+published on-chain.
 
 An idle Anvil node produces no periodic blocks. Once a quote arrives, mine
 a block from another shell inside `dev` or enable interval mining.
@@ -110,8 +116,13 @@ The engine saves the signed bytes and hash before each submission. A lost
 response leaves the outcome uncertain, so the engine keeps all attempts
 eligible for confirmation. It does the same for `nonce too low` or
 `replacement transaction underpriced` during replacement. Every submitted
-replacement counts toward the limit. Other node rejections, reverted
-receipts and invalid responses stop the engine.
+replacement counts toward the limit. Other node rejections and invalid
+responses stop the engine.
+
+A reverted transaction stops the engine unless it was a pool update included
+at or after its deadline. In that case the engine records the consumed nonce
+and waits for a newer quote. If the receipt arrives late, the engine checks
+the timestamp of the actual inclusion block.
 
 `max_quote_age_ms` applies at submission. An older attempt can still be mined.
 If all attempts disappear from the pool after the limit, the engine keeps waiting.

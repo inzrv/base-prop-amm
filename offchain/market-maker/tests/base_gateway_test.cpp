@@ -896,6 +896,58 @@ TEST_F(BaseGatewayLoopback, RpcMethodsReuseConnectionAndValidateParameters)
         });
 }
 
+TEST_F(BaseGatewayLoopback, BlockTimestampRequiresMatchingHashAndCanonicalQuantity)
+{
+    asio::io_context context;
+    BaseGateway gateway(
+        {"127.0.0.1", port_, "/", false}, ws_endpoint(), [](BaseEvent) {}, test_options());
+    const std::string hash = "0x" + std::string(64, 'a');
+    const std::string uppercase = "0x" + std::string(64, 'A');
+    const std::vector<json::value> invalid = {
+        nullptr,
+        json::object{{"timestamp", "0x1"}},
+        json::object{{"hash", "0x" + std::string(64, 'b')}, {"timestamp", "0x1"}},
+        json::object{{"hash", hash}},
+        json::object{{"hash", hash}, {"timestamp", 1}},
+        json::object{{"hash", hash}, {"timestamp", "0x01"}},
+        json::object{{"hash", hash}, {"timestamp", "0x10000000000000000"}}};
+    WithPeer(
+        [&](tcp::socket socket) {
+            const auto respond = [&](const json::value& result) {
+                const auto body = json::parse(support::read_request(socket).body()).as_object();
+                EXPECT_EQ(body.at("method").as_string(), "eth_getBlockByHash");
+                EXPECT_EQ(body.at("params").as_array(), (json::array{hash, false}));
+                http::response<http::string_body> response{http::status::ok, 11};
+                response.body() = json::serialize(
+                    json::object{{"jsonrpc", "2.0"}, {"id", body.at("id")}, {"result", result}});
+                response.prepare_payload();
+                http::write(socket, response);
+            };
+            respond(json::object{{"hash", uppercase}, {"timestamp", "0x6553f100"}});
+            for (const auto& result : invalid) {
+                respond(result);
+            }
+            drain_until_peer_closed(socket);
+        },
+        [&] {
+            auto operation = [&]() -> asio::awaitable<void> {
+                co_await gateway.connect();
+                EXPECT_EQ(co_await gateway.block_timestamp(uppercase), 1700000000u);
+                for (const auto& result : invalid) {
+                    bool rejected = false;
+                    try {
+                        (void)co_await gateway.block_timestamp(hash);
+                    } catch (const std::runtime_error&) {
+                        rejected = true;
+                    }
+                    EXPECT_TRUE(rejected) << "Accepted invalid block " << json::serialize(result);
+                }
+                gateway.stop();
+            };
+            run_rpc(context, operation());
+        });
+}
+
 class BaseRpcInvalidResponse : public BaseGatewayLoopback,
                                public testing::WithParamInterface<std::string> {};
 TEST_P(BaseRpcInvalidResponse, RejectsInvalidResponseWithoutRetry)
@@ -1020,8 +1072,8 @@ TEST(BaseRpcValidation, RejectsInvalidInputsBeforeNetworkIo)
     BaseGateway gateway({"127.0.0.1", "1", "/", false}, {"127.0.0.1", "1", "/", false},
                         [](BaseEvent) {});
     auto operation = [&]() -> asio::awaitable<void> {
-        bool invalid_address = false, invalid_hash = false, invalid_bytes = false,
-             empty_transaction = false, disconnected = false;
+        bool invalid_address = false, invalid_hash = false, invalid_block_hash = false,
+             invalid_bytes = false, empty_transaction = false, disconnected = false;
         try {
             (void)co_await gateway.get_transaction_count("0x01");
         } catch (const std::runtime_error&) {
@@ -1031,6 +1083,11 @@ TEST(BaseRpcValidation, RejectsInvalidInputsBeforeNetworkIo)
             (void)co_await gateway.get_transaction_receipt("0x01");
         } catch (const std::runtime_error&) {
             invalid_hash = true;
+        }
+        try {
+            (void)co_await gateway.block_timestamp("0x01");
+        } catch (const std::runtime_error&) {
+            invalid_block_hash = true;
         }
         try {
             (void)co_await gateway.send_raw_transaction("0x123");
@@ -1050,6 +1107,7 @@ TEST(BaseRpcValidation, RejectsInvalidInputsBeforeNetworkIo)
         }
         EXPECT_TRUE(invalid_address);
         EXPECT_TRUE(invalid_hash);
+        EXPECT_TRUE(invalid_block_hash);
         EXPECT_TRUE(invalid_bytes);
         EXPECT_TRUE(empty_transaction);
         EXPECT_TRUE(disconnected);

@@ -4,13 +4,14 @@ An experimental proprietary automated market maker for Base, built with C++20
 and Solidity. The project explores how to price swaps using live exchange data
 while accounting for inventory risk, transaction latency and gas costs.
 
-The prototype publishes the ETH/USDT midpoint from Binance Spot to a local
-`PriceFeed` contract. It signs transactions, replaces pending updates and
-tracks receipts. Swap execution and inventory-aware pricing are planned.
+The prototype turns Binance Spot ETH/USDC quotes into fixed bids and asks
+for a [WETH/USDC pool](docs/contracts/fixed-price-pool.md) on Anvil.
+Each quote has a shared volume limit and an expiry. The engine signs
+transactions, replaces pending updates and tracks receipts.
 
 ## Quick start
 
-Run all three integration scenarios with isolated Anvil nodes and simulated quotes.
+Run all four integration scenarios with isolated Anvil nodes and simulated quotes.
 
 ```sh
 docker compose run --rm --build dev ./tests/run-all.sh

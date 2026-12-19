@@ -235,7 +235,7 @@ publication::Options publication_options(const json::value& value,
         object(value, path, parent,
                {"contract_address", "chain_id", "private_key_env", "symbol", "gas_limit",
                 "max_fee_per_gas", "max_priority_fee_per_gas", "max_quote_age_ms",
-                "max_replacements", "replacement_fee_cap_per_gas"});
+                "max_replacements", "replacement_fee_cap_per_gas", "pool"});
     const auto maximum = std::numeric_limits<std::uint64_t>::max();
     publication::Options options{
         .contract_address = text_field(settings, "contract_address", path, parent),
@@ -256,6 +256,17 @@ publication::Options publication_options(const json::value& value,
         options.replacement_fee_cap_per_gas =
             integer_field(settings, "replacement_fee_cap_per_gas", path, parent,
                           options.max_fee_per_gas, maximum);
+    }
+    if (const auto* pool = settings.if_contains("pool")) {
+        constexpr std::string_view pool_path = "publication.pool";
+        const auto& fields =
+            object(*pool, path, pool_path, {"spread_bps", "max_volume_weth", "ttl_seconds"});
+        options.pool = publication::PoolOptions{
+            .spread_bps = positive_integer(fields, "spread_bps", path, pool_path, 10'000),
+            .max_volume_weth = text_field(fields, "max_volume_weth", path, pool_path),
+            .ttl = std::chrono::seconds(
+                positive_integer(fields, "ttl_seconds", path, pool_path, 86'400)),
+        };
     }
     try {
         publication::validate_options(options);

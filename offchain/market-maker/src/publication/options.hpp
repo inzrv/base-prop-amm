@@ -3,10 +3,19 @@
 #include "evm/types.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 
 namespace market_maker::publication {
+
+struct PoolOptions {
+    // Full bid/ask spread in basis points, split equally around the midpoint.
+    std::uint64_t spread_bps = 0;
+    std::string max_volume_weth;
+    std::chrono::seconds ttl{0};
+};
 
 struct Options {
     evm::Address contract_address;
@@ -19,6 +28,8 @@ struct Options {
     std::chrono::milliseconds max_quote_age{5000};
     std::uint64_t max_replacements = 3;
     std::uint64_t replacement_fee_cap_per_gas = std::numeric_limits<std::uint64_t>::max();
+    // Without pool settings the publisher targets the original midpoint feed.
+    std::optional<PoolOptions> pool = std::nullopt;
 };
 
 void validate_options(const Options& options);
