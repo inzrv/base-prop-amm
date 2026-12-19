@@ -1,6 +1,7 @@
 #pragma once
 
 #include "evm/types.hpp"
+#include "evm/uint256.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -13,7 +14,7 @@ namespace market_maker::publication {
 struct PoolOptions {
     // Full bid/ask spread in basis points, split equally around the midpoint.
     std::uint64_t spread_bps = 0;
-    std::string max_volume_weth;
+    evm::Uint256 max_volume_wei = 0;
     std::chrono::seconds ttl{0};
 };
 

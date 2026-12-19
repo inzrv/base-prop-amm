@@ -1026,7 +1026,7 @@ protected:
         quote_symbol_ = "ETHUSDC";
         auto settings = publishing_options();
         settings.publication.value().pool = market_maker::publication::PoolOptions{
-            .spread_bps = 10, .max_volume_weth = "1", .ttl = 10s};
+            .spread_bps = 10, .max_volume_wei = 1'000'000'000'000'000'000ULL, .ttl = 10s};
         return settings;
     }
 

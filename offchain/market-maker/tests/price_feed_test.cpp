@@ -112,7 +112,7 @@ TEST(PoolQuote, UsesChainTimeAndDeductsWholeSecondsAlreadyElapsed)
 
 TEST(PoolQuote, EncodesBothSidesVolumeAndAbsoluteExpiry)
 {
-    const PoolOptions pool{10, "1", std::chrono::seconds{5}};
+    const PoolOptions pool{10, 1'000'000'000'000'000'000ULL, std::chrono::seconds{5}};
     const auto update = prepare_pool_update(pool_quote(), pool, 1'700'000'000);
     EXPECT_EQ(update.scaled_bid, "299850000000");
     EXPECT_EQ(update.scaled_ask, "300150000000");
@@ -130,7 +130,7 @@ TEST(PoolQuote, SplitsAnOddSpreadAndRoundsOnlyAfterApplyingIt)
     auto quote = pool_quote();
     quote.bid_price = "1.00000001";
     quote.ask_price = "1.00000002";
-    const PoolOptions pool{1, "0.000000000000000001", std::chrono::seconds{1}};
+    const PoolOptions pool{1, 1, std::chrono::seconds{1}};
     const auto update = prepare_pool_update(quote, pool, 10);
     EXPECT_EQ(update.scaled_bid, "99995001");
     EXPECT_EQ(update.scaled_ask, "100005002");
@@ -139,7 +139,7 @@ TEST(PoolQuote, SplitsAnOddSpreadAndRoundsOnlyAfterApplyingIt)
 
 TEST(PoolQuote, RejectsUnusableInputs)
 {
-    const PoolOptions pool{10, "1", std::chrono::seconds{5}};
+    const PoolOptions pool{10, 1'000'000'000'000'000'000ULL, std::chrono::seconds{5}};
     auto quote = pool_quote();
     EXPECT_THROW(prepare_pool_update(quote, pool, 0), std::invalid_argument);
     quote.update_id = 0;

@@ -17,11 +17,11 @@ add_library(market-maker-json src/json.cpp)
 target_link_libraries(market-maker-json PUBLIC Boost::headers)
 target_compile_features(market-maker-json PUBLIC cxx_std_20)
 
-add_library(market-maker-evm src/evm/encoding.cpp src/evm/transaction.cpp)
+add_library(market-maker-evm src/evm/encoding.cpp src/evm/transaction.cpp src/evm/uint256.cpp)
 target_include_directories(market-maker-evm PUBLIC src)
 target_include_directories(market-maker-evm SYSTEM PRIVATE ${SECP256K1_INCLUDE_DIR})
 target_compile_features(market-maker-evm PUBLIC cxx_std_20)
-target_link_libraries(market-maker-evm PRIVATE OpenSSL::Crypto ${SECP256K1_LIBRARY})
+target_link_libraries(market-maker-evm PUBLIC Boost::headers PRIVATE OpenSSL::Crypto ${SECP256K1_LIBRARY})
 
 add_library(market-maker-publication src/publication/price_feed.cpp)
 target_link_libraries(market-maker-publication PUBLIC market-maker-evm Boost::headers)

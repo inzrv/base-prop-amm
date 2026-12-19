@@ -75,8 +75,7 @@ Fraction scaled_midpoint(const market_data::QuoteUpdate& quote)
     return {(bid.value + ask.value) * power10(8), 2 * power10(scale)};
 }
 
-// Return the checked volume in wei so encoding uses the same conversion as startup.
-cpp_int validate_pool(const PoolOptions& pool)
+void validate_pool(const PoolOptions& pool)
 {
     if (pool.spread_bps == 0 || pool.spread_bps > 10'000) {
         throw std::invalid_argument("publication.pool.spread_bps must be between 1 and 10000");
@@ -84,15 +83,11 @@ cpp_int validate_pool(const PoolOptions& pool)
     if (pool.ttl.count() <= 0 || pool.ttl > std::chrono::hours(24)) {
         throw std::invalid_argument("publication.pool.ttl_seconds must be between 1 and 86400");
     }
-    auto volume = decimal(pool.max_volume_weth, "publication.pool.max_volume_weth");
-    if (volume.scale > 18) {
-        throw std::invalid_argument("publication.pool.max_volume_weth exceeds 18 decimal places");
+    if (pool.max_volume_wei == 0 ||
+        pool.max_volume_wei > std::numeric_limits<boost::multiprecision::uint128_t>::max()) {
+        throw std::invalid_argument(
+            "publication.pool.max_volume_weth must fit in positive uint128 wei");
     }
-    volume.value *= power10(18 - volume.scale);
-    if (volume.value >= (cpp_int(1) << 128)) {
-        throw std::invalid_argument("publication.pool.max_volume_weth exceeds uint128 wei");
-    }
-    return volume.value;
 }
 
 std::string abi_word(const cpp_int& value)
@@ -173,7 +168,7 @@ PoolUpdate prepare_pool_update(const market_data::QuoteUpdate& quote, const Pool
     if (quote.symbol != "ETHUSDC" || quote.update_id == 0 || valid_until == 0) {
         throw std::invalid_argument("Expected an ETHUSDC quote with a positive ID and expiry");
     }
-    const auto volume = validate_pool(options);
+    validate_pool(options);
     const auto mid = scaled_midpoint(quote);
     // Divide the full spread by two without truncating odd basis points.
     constexpr std::uint64_t divisor = 2 * 10'000;
@@ -189,7 +184,7 @@ PoolUpdate prepare_pool_update(const market_data::QuoteUpdate& quote, const Pool
     return {.scaled_bid = bid.str(),
             .scaled_ask = ask.str(),
             .calldata = selector + abi_word(quote.update_id) + abi_word(bid) + abi_word(ask) +
-                        abi_word(volume) + abi_word(valid_until)};
+                        abi_word(options.max_volume_wei) + abi_word(valid_until)};
 }
 
 } // namespace market_maker::publication

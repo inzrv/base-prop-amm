@@ -572,7 +572,7 @@ TEST_F(ConfigFile, RequiresExplicitPoolParametersAndTheMatchingSymbol)
     ASSERT_TRUE(options.has_value());
     ASSERT_TRUE(options->pool.has_value());
     EXPECT_EQ(options->pool->spread_bps, 10u);
-    EXPECT_EQ(options->pool->max_volume_weth, "0.250000000000000001");
+    EXPECT_EQ(options->pool->max_volume_wei, 250000000000000001ULL);
     EXPECT_EQ(options->pool->ttl, 15s);
 
     for (const auto* field : {"spread_bps", "max_volume_weth", "ttl_seconds"}) {

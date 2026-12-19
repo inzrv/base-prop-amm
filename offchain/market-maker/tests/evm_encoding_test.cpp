@@ -1,4 +1,5 @@
 #include "evm/encoding.hpp"
+#include "evm/uint256.hpp"
 
 #include <gtest/gtest.h>
 
@@ -114,3 +115,33 @@ TEST(EvmEncoding, RejectsUnknownTagsAndInvalidBlockNumbers)
 }
 
 } // namespace
+
+TEST(EvmUnits, PreservesExactTokenAmounts)
+{
+    const evm::Uint256 amount = evm::parse_units("1.000000000000000001", 18);
+    EXPECT_EQ(amount, 1'000'000'000'000'000'001ULL);
+    EXPECT_EQ(evm::format_units(amount, 18), "1.000000000000000001");
+    EXPECT_EQ(evm::parse_units("00012.340", 6), 12'340'000);
+    EXPECT_EQ(evm::format_units(12'340'000, 6), "12.34");
+    EXPECT_EQ(evm::format_units(1, 6), "0.000001");
+    EXPECT_EQ(evm::format_units(0, 18), "0");
+    EXPECT_EQ(evm::format_units(10'000'000, 6), "10");
+}
+
+TEST(EvmUnits, RejectsInvalidAndInexactAmounts)
+{
+    for (const auto* input : {"", ".1", "1.", "-1", "1.2.3", "1e2", " 1", "0.0000001"}) {
+        EXPECT_THROW(evm::parse_units(input, 6), std::invalid_argument);
+    }
+    EXPECT_THROW(evm::parse_units("1.1", 0), std::invalid_argument);
+}
+
+TEST(EvmUnits, ChecksUint256Boundaries)
+{
+    const auto maximum = std::numeric_limits<evm::Uint256>::max();
+    const auto text = evm::format_units(maximum, 0);
+    EXPECT_EQ(evm::parse_units(text, 0), maximum);
+    EXPECT_EQ(evm::parse_units(evm::format_units(maximum, 18), 18), maximum);
+    EXPECT_THROW(evm::parse_units(text, 1), std::overflow_error);
+    EXPECT_THROW(evm::parse_units(text.substr(0, text.size() - 1) + "6", 0), std::overflow_error);
+}

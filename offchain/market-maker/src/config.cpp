@@ -1,6 +1,7 @@
 #include "config.hpp"
 
 #include "evm/encoding.hpp"
+#include "evm/uint256.hpp"
 #include "gateways/reconnect.hpp"
 #include "network/endpoint.hpp"
 #include "logging/logging.hpp"
@@ -261,9 +262,16 @@ publication::Options publication_options(const json::value& value,
         constexpr std::string_view pool_path = "publication.pool";
         const auto& fields =
             object(*pool, path, pool_path, {"spread_bps", "max_volume_weth", "ttl_seconds"});
+        const auto volume = text_field(fields, "max_volume_weth", path, pool_path);
+        evm::Uint256 volume_wei;
+        try {
+            volume_wei = evm::parse_units(volume, 18);
+        } catch (const std::exception& error) {
+            fail(path, "publication.pool.max_volume_weth", error.what());
+        }
         options.pool = publication::PoolOptions{
             .spread_bps = positive_integer(fields, "spread_bps", path, pool_path, 10'000),
-            .max_volume_weth = text_field(fields, "max_volume_weth", path, pool_path),
+            .max_volume_wei = volume_wei,
             .ttl = std::chrono::seconds(
                 positive_integer(fields, "ttl_seconds", path, pool_path, 86'400)),
         };
