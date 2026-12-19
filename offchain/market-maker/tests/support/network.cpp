@@ -4,6 +4,7 @@
 
 #include <boost/asio/error.hpp>
 #include <boost/asio/read.hpp>
+#include <boost/system/system_error.hpp>
 
 #include <array>
 #include <string>
@@ -12,6 +13,22 @@ namespace market_maker::test_support {
 namespace asio = boost::asio;
 namespace beast = boost::beast;
 using asio::ip::tcp;
+
+beast::error_code operation_error(const std::function<void()>& operation)
+{
+    try {
+        operation();
+        ADD_FAILURE() << "Operation unexpectedly succeeded";
+    } catch (const boost::system::system_error& error) {
+        return error.code();
+    }
+    return {};
+}
+
+void expect_error(const std::function<void()>& operation, beast::error_code expected)
+{
+    EXPECT_EQ(operation_error(operation), expected);
+}
 
 void expect_peer_closed(tcp::socket& socket)
 {

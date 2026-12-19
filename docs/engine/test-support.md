@@ -14,6 +14,9 @@ Loopback tests skip only when the environment forbids listening sockets.
 Use [CTest](overview.md#component-tests) to enforce the ten-second timeout
 for each case, including blocked server I/O.
 
+Configuration and logging tests use `TempDirectory` from `temp_directory.hpp`.
+Each instance removes its directory when it goes out of scope.
+
 ## Coroutine execution
 
 Choose a helper from `io.hpp` based on what should remain after the operation.

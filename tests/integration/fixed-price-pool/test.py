@@ -9,48 +9,18 @@ sys.path.insert(0, str(HERE.parent))
 from support import environment
 from support.anvil import ADDRESS
 from support.contracts import deploy
-from support.publication import publication_session
+from support.publication import WETH, publication_session
 
 
-WETH = 10**18
 USDC = 10**6
 BUY = "buyWeth(uint128,uint256,uint64)"
 SELL = "sellWeth(uint128,uint256,uint64)"
-OPTIONS = {"spread_bps": 10, "max_volume_weth": "1", "ttl_seconds": 60}
 
 
-def timestamp(rpc):
-    return int(rpc.call("eth_getBlockByNumber", ["latest", False])["timestamp"], 16)
-
-
-def wait_for_last_head(test):
-    # Finish processing the previous swap before offering a new quote.
-    last = test.rpc.latest()["number"]
-    skipped = f"Publication skipped: block={last} reason=quote already processed"
-    test.mm.wait("last processed head", lambda: skipped in test.mm.logs())
-
-
-def submit(test, update, midpoint):
-    nonce = int(test.rpc.call("eth_getTransactionCount", [ADDRESS, "latest"]), 16)
-    test.quote(update, midpoint - 1, midpoint + 1)
-    test.mine()
-    tx = test.wait_for_acceptance(nonce - test.initial_nonce)
-    return tx, nonce, timestamp(test.rpc)
-
-
-def publish(test, pool, update, midpoint, bid, ask):
-    quotes = test.result.setdefault("quotes", [])
-    tx, nonce, head_time = submit(test, update, midpoint)
-    test.mine()
-    test.wait_for_confirmation(tx, nonce, update)
-    quote = pool.read("quote()")
-    expiry = quote[3]
-    if quote != (update, bid, ask, expiry, WETH):
-        raise RuntimeError(f"Incorrect fixed-price quote: {quote}")
-    if not timestamp(test.rpc) < expiry <= head_time + OPTIONS["ttl_seconds"]:
-        raise RuntimeError(f"Unexpected expiry: {expiry} for submission head {head_time}")
-    quotes.append({"tx": tx, "id": update, "bid": bid, "ask": ask, "valid_until": expiry})
-    return expiry
+def publish(test, update, midpoint):
+    tx = test.submit(update, midpoint)
+    test.rpc.mine()
+    return test.expect_included(tx)["valid_until"]
 
 
 def scenario(env):
@@ -84,41 +54,43 @@ def scenario(env):
             "tx": receipt["transactionHash"], "method": method, "reverted": revert,
             "weth_wei": amount, "usdc_units": value, "remaining_volume_wei": remaining})
 
-    with publication_session(env, pool.address, symbol="ETHUSDC", pool=OPTIONS) as test:
-        expiry = publish(test, pool, 100, 3000, 299_850_000_000, 300_150_000_000)
+    with publication_session(env, pool) as test:
+        expiry = publish(test, 100, 3000)
         # Different buy sizes execute at the same ask. A sale uses the rest of the same cap.
         trade(BUY, WETH // 4, 750_375_000, 100, 3 * WETH // 4)
         trade(BUY, 35 * WETH // 100, 1_050_525_000, 100, 4 * WETH // 10)
         trade(SELL, 4 * WETH // 10, 1_199_400_000, 100, 0)
         trade(BUY, WETH // 10, 300_150_000, 100, 0, revert=True)
-        if timestamp(rpc) >= expiry:
+        if rpc.latest()["timestamp"] >= expiry:
             raise RuntimeError("The quote expired before testing volume exhaustion")
 
-        wait_for_last_head(test)
-        expiry = publish(test, pool, 101, 3100, 309_845_000_000, 310_155_000_000)
+        test.expect_idle()
+        expiry = publish(test, 101, 3100)
         rpc.call("evm_setNextBlockTimestamp", [expiry - 1])
         trade(BUY, WETH // 10, 310_155_000, 101, 9 * WETH // 10)
         rpc.call("evm_setNextBlockTimestamp", [expiry])
         trade(BUY, WETH // 10, 310_155_000, 101, 9 * WETH // 10, revert=True)
-        if timestamp(rpc) != expiry:
+        if rpc.latest()["timestamp"] != expiry:
             raise RuntimeError("Expiry check did not run at the deadline")
 
         # A late update consumes a nonce, but cannot refresh an expired quote.
-        wait_for_last_head(test)
+        test.expect_idle()
         previous = pool.read("quote()")
-        tx, nonce, head_time = submit(test, 102, 3150)
-        rpc.call("evm_setNextBlockTimestamp", [head_time + OPTIONS["ttl_seconds"]])
-        test.mine()
+        tx = test.submit(102, 3150)
+        attempt = test.result["attempts"][-1]
+        rpc.call("evm_setNextBlockTimestamp", [attempt["valid_until"]])
+        test.rpc.mine()
         receipt = rpc.call("eth_getTransactionReceipt", [tx])
         if not receipt or receipt["status"] != "0x0" or pool.read("quote()") != previous:
             raise RuntimeError(f"Late publication did not revert cleanly: {receipt}")
         block = int(receipt["blockNumber"], 16)
-        message = f"Publication reverted after expiry: block={block} nonce={nonce} tx={tx} update=102"
-        test.mm.wait("expired publication", lambda: message in test.mm.logs())
+        test.mm.wait_for_log(f"Publication reverted after expiry: block={block} "
+                             f"nonce={attempt['nonce']} tx={tx} update=102")
         env.result["expired_submission"] = tx
-        wait_for_last_head(test)
-        publish(test, pool, 103, 3200, 319_840_000_000, 320_160_000_000)
-    return "Fixed-price swaps respected bid/ask, volume and expiry. MM recovered after a late update"
+        test.expect_idle()
+        publish(test, 103, 3200)
+        test.expect_idle()
+    return "Swaps respected bid/ask, volume and expiry. MM recovered after a late update"
 
 
 if __name__ == "__main__":

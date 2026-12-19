@@ -6,8 +6,10 @@ while accounting for inventory risk, transaction latency and gas costs.
 
 The prototype turns Binance Spot ETH/USDC quotes into fixed bids and asks
 for a [WETH/USDC pool](docs/contracts/fixed-price-pool.md) on Anvil.
-Each quote has a shared volume limit and an expiry. The engine signs
-transactions, replaces pending updates and tracks receipts.
+Each quote has a shared volume limit and an expiry. In publication mode
+the engine signs transactions, replaces pending updates and tracks receipts.
+The [default configuration](offchain/market-maker/config.json) only watches
+ETH/USDT quotes and block headers.
 
 ## Quick start
 

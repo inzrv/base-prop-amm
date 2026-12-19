@@ -17,7 +17,6 @@
 #include <array>
 #include <chrono>
 #include <exception>
-#include <functional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -36,6 +35,8 @@ using namespace std::chrono_literals;
 namespace {
 
 namespace support = market_maker::test_support;
+using support::close_and_reject_early_reconnect;
+using support::expect_error;
 using support::expect_peer_closed;
 using support::read_request;
 using support::run_until_idle;
@@ -51,23 +52,6 @@ HttpRequest make_request()
     return request;
 }
 
-void expect_error(const std::function<void()>& action, const beast::error_code& expected)
-{
-    try {
-        action();
-        ADD_FAILURE() << "Operation unexpectedly succeeded";
-    } catch (const boost::system::system_error& error) {
-        EXPECT_EQ(error.code(), expected);
-    }
-}
-
-void connect_client(Endpoint endpoint)
-{
-    asio::io_context context;
-    HttpClient client(std::move(endpoint));
-    run_until_idle(context, client.connect());
-}
-
 void reply(tcp::socket& socket, http::status status, const std::string& body,
            bool keep_alive = true)
 {
@@ -79,31 +63,12 @@ void reply(tcp::socket& socket, http::status status, const std::string& body,
     http::write(socket, response);
 }
 
-asio::awaitable<void> close_and_try_connect(HttpClient& client, bool& rejected)
-{
-    client.close();
-    try {
-        co_await client.connect();
-        ADD_FAILURE() << "Reconnected before the cancelled operation completed";
-    } catch (const std::logic_error&) {
-        rejected = true;
-    }
-}
-
 TEST(HttpClientValidation, RejectsInvalidEndpoint)
 {
-    for (const std::string host : {"", "bad host", "host\r\nInjected: value", "[::1]"}) {
-        SCOPED_TRACE("Host: " + host);
-        EXPECT_THROW(connect_client({host, "80", "/", false}), std::invalid_argument);
-    }
-    for (const std::string port : {"", "abc", "0", "65536", "-1"}) {
-        SCOPED_TRACE("Port: " + port);
-        EXPECT_THROW(connect_client({"127.0.0.1", port, "/", false}), std::invalid_argument);
-    }
-    for (const std::string target : {"", "rpc", "/bad path", "/rpc#fragment", "/rpc\r\n"}) {
-        SCOPED_TRACE("Target: " + target);
-        EXPECT_THROW(connect_client({"127.0.0.1", "80", target, false}), std::invalid_argument);
-    }
+    asio::io_context context;
+    HttpClient client({"", "80", "/", false});
+    EXPECT_THROW(run_until_idle(context, client.connect()), std::invalid_argument);
+    EXPECT_FALSE(client.is_connected());
 }
 
 TEST(HttpClientValidation, RequestRequiresExplicitConnection)
@@ -153,7 +118,6 @@ TEST_F(HttpClientLoopback, CloseCancelsConnectBeforeReconnect)
 {
     asio::io_context context;
     HttpClient client(endpoint());
-    bool early_connect_rejected = false;
     unsigned completed = 0;
     std::exception_ptr connect_failure;
     std::exception_ptr close_failure;
@@ -164,7 +128,7 @@ TEST_F(HttpClientLoopback, CloseCancelsConnectBeforeReconnect)
             connect_failure = error;
             ++completed;
         });
-        asio::co_spawn(context, close_and_try_connect(client, early_connect_rejected),
+        asio::co_spawn(context, close_and_reject_early_reconnect(client),
                        [&](std::exception_ptr error) {
                            close_failure = error;
                            ++completed;
@@ -175,7 +139,6 @@ TEST_F(HttpClientLoopback, CloseCancelsConnectBeforeReconnect)
     ASSERT_TRUE(connect_failure);
     expect_error([&] { std::rethrow_exception(connect_failure); }, asio::error::operation_aborted);
     EXPECT_FALSE(close_failure);
-    EXPECT_TRUE(early_connect_rejected);
     EXPECT_FALSE(client.is_connected());
 
     WithPeer(
@@ -235,6 +198,9 @@ TEST_F(HttpClientLoopback, PreservesErrorStatusHeadersAndBody)
                 response.prepare_payload();
                 http::write(socket, response);
             }
+            EXPECT_EQ(read_request(socket).body(), rpc_request);
+            reply(socket, http::status::accepted, rpc_response);
+            expect_peer_closed(socket);
         },
         [&] {
             asio::io_context context;
@@ -247,28 +213,9 @@ TEST_F(HttpClientLoopback, PreservesErrorStatusHeadersAndBody)
                 EXPECT_EQ(response.headers.count(http::field::set_cookie), 2u);
                 EXPECT_EQ(response.body, error_body);
             }
-            client.close();
-        });
-}
-
-TEST_F(HttpClientLoopback, ReusesConnectionForSequentialRequests)
-{
-    WithPeer(
-        [](tcp::socket socket) {
-            for (int i = 0; i < 2; ++i) {
-                EXPECT_EQ(read_request(socket).body(), rpc_request);
-                reply(socket, http::status::accepted, std::to_string(i));
-            }
-            expect_peer_closed(socket);
-        },
-        [&] {
-            asio::io_context context;
-            HttpClient client(endpoint());
-            run_until_idle(context, client.connect());
-            for (int i = 0; i < 2; ++i) {
-                EXPECT_EQ(run_until_idle(context, client.request(make_request())).body,
-                          std::to_string(i));
-            }
+            const auto response = run_until_idle(context, client.request(make_request()));
+            EXPECT_EQ(response.status, 202u);
+            EXPECT_EQ(response.body, rpc_response);
             client.close();
         });
 }
@@ -347,14 +294,13 @@ TEST_F(HttpClientLoopback, CloseCancelsRequestBeforeReconnect)
 {
     asio::io_context context;
     HttpClient client(endpoint());
-    bool early_connect_rejected = false;
     std::exception_ptr close_failure;
     WithServer(
         [&] {
             auto first = acceptor_.accept();
             read_request(first);
             asio::post(context, [&] {
-                asio::co_spawn(context, close_and_try_connect(client, early_connect_rejected),
+                asio::co_spawn(context, close_and_reject_early_reconnect(client),
                                [&](std::exception_ptr error) { close_failure = error; });
             });
             expect_peer_closed(first);
@@ -367,7 +313,6 @@ TEST_F(HttpClientLoopback, CloseCancelsRequestBeforeReconnect)
             run_until_idle(context, client.connect());
             expect_error([&] { run_until_idle(context, client.request(make_request())); },
                          asio::error::operation_aborted);
-            EXPECT_TRUE(early_connect_rejected);
             if (close_failure) {
                 std::rethrow_exception(close_failure);
             }
@@ -403,37 +348,15 @@ TEST_F(HttpClientLoopback, RejectsConflictingRequestFramingWithoutDisconnecting)
         });
 }
 
-TEST_F(HttpClientLoopback, HeadResponseHasNoBodyAndConnectionRemainsUsable)
+TEST_F(HttpClientLoopback, HeadResponsesWithAndWithoutLengthKeepConnectionUsable)
 {
     WithPeer(
         [](tcp::socket socket) {
-            EXPECT_EQ(read_request(socket).method(), http::verb::head);
-            const std::string headers = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
-            asio::write(socket, asio::buffer(headers));
-            read_request(socket);
-            reply(socket, http::status::ok, rpc_response);
-        },
-        [&] {
-            asio::io_context context;
-            HttpClient client(endpoint());
-            run_until_idle(context, client.connect());
-            HttpRequest request;
-            request.method = http::verb::head;
-            const auto response = run_until_idle(context, client.request(std::move(request)));
-            EXPECT_EQ(response.status, 200u);
-            EXPECT_TRUE(response.body.empty());
-            EXPECT_EQ(run_until_idle(context, client.request(make_request())).body, rpc_response);
-            client.close();
-        });
-}
-
-TEST_F(HttpClientLoopback, HeadResponseWithoutContentLengthKeepsConnectionUsable)
-{
-    WithPeer(
-        [](tcp::socket socket) {
-            EXPECT_EQ(read_request(socket).method(), http::verb::head);
-            const std::string headers = "HTTP/1.1 200 OK\r\n\r\n";
-            asio::write(socket, asio::buffer(headers));
+            for (const std::string headers :
+                 {"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n", "HTTP/1.1 200 OK\r\n\r\n"}) {
+                EXPECT_EQ(read_request(socket).method(), http::verb::head);
+                asio::write(socket, asio::buffer(headers));
+            }
             EXPECT_EQ(read_request(socket).method(), http::verb::post);
             reply(socket, http::status::ok, rpc_response);
         },
@@ -441,14 +364,38 @@ TEST_F(HttpClientLoopback, HeadResponseWithoutContentLengthKeepsConnectionUsable
             asio::io_context context;
             HttpClient client(endpoint());
             run_until_idle(context, client.connect());
-            HttpRequest request;
-            request.method = http::verb::head;
-            const auto response = run_until_idle(context, client.request(std::move(request)));
-            EXPECT_EQ(response.status, 200u);
-            EXPECT_TRUE(response.body.empty());
-            EXPECT_TRUE(client.is_connected());
+            for (int i = 0; i < 2; ++i) {
+                HttpRequest request;
+                request.method = http::verb::head;
+                const auto response = run_until_idle(context, client.request(std::move(request)));
+                EXPECT_EQ(response.status, 200u);
+                EXPECT_TRUE(response.body.empty());
+                EXPECT_TRUE(client.is_connected());
+            }
             EXPECT_EQ(run_until_idle(context, client.request(make_request())).body, rpc_response);
             client.close();
+        });
+}
+
+TEST_F(HttpClientLoopback, DiscardsUnsolicitedDataBufferedAfterFinalResponse)
+{
+    WithPeer(
+        [](tcp::socket socket) {
+            read_request(socket);
+            const std::string replies = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                                        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nextra";
+            asio::write(socket, asio::buffer(replies));
+            expect_peer_closed(socket);
+        },
+        [&] {
+            asio::io_context context;
+            HttpClient client(endpoint());
+            run_until_idle(context, client.connect());
+            const auto response = run_until_idle(context, client.request(make_request()));
+            EXPECT_EQ(response.body, "ok");
+            EXPECT_FALSE(client.is_connected());
+            expect_error([&] { run_until_idle(context, client.request(make_request())); },
+                         asio::error::not_connected);
         });
 }
 

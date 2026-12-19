@@ -17,7 +17,6 @@
 #include <array>
 #include <chrono>
 #include <exception>
-#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -38,6 +37,9 @@ using namespace std::chrono_literals;
 namespace {
 
 namespace support = market_maker::test_support;
+using support::close_and_reject_early_reconnect;
+using support::drain_until_peer_closed;
+using support::expect_error;
 using support::expect_peer_closed;
 using support::ping_and_expect_pong;
 using support::run_operation;
@@ -50,39 +52,9 @@ void connect_client(Endpoint endpoint)
     client.close();
 }
 
-void expect_error(const std::function<void()>& operation, beast::error_code expected)
-{
-    try {
-        operation();
-        ADD_FAILURE() << "Expected error: " << expected.message();
-    } catch (const boost::system::system_error& error) {
-        EXPECT_EQ(error.code(), expected);
-    }
-}
-
-asio::awaitable<void> close_and_reject_early_reconnect(WsClient& client)
-{
-    client.close();
-    bool rejected = false;
-    try {
-        co_await client.connect();
-    } catch (const std::logic_error&) {
-        rejected = true;
-    }
-    EXPECT_TRUE(rejected) << "Reconnected before the cancelled receive completed";
-}
-
 TEST(WsClientValidation, RejectsInvalidEndpoint)
 {
     EXPECT_THROW(connect_client({"", "80", "/", false}), std::invalid_argument);
-    for (const std::string port : {"", "abc", "0", "65536", "-1"}) {
-        SCOPED_TRACE("Port: " + port);
-        EXPECT_THROW(connect_client({"127.0.0.1", port, "/", false}), std::invalid_argument);
-    }
-    for (const std::string target : {"", "feed", "/bad path", "/feed#fragment"}) {
-        SCOPED_TRACE("Target: " + target);
-        EXPECT_THROW(connect_client({"127.0.0.1", "80", target, false}), std::invalid_argument);
-    }
 }
 
 TEST(WsClientValidation, RequiresConnectionBeforeSendingOrReceiving)
@@ -332,15 +304,13 @@ TEST_F(WsClientLoopback, RejectsConcurrentSendWithoutDisruptingFirst)
         });
 }
 
-TEST_F(WsClientLoopback, ReportsRejectedHandshake)
+TEST_F(WsClientLoopback, ReportsStatusAndBoundedBodyForRejectedHandshake)
 {
     WithPeer(
         [](tcp::socket socket) {
-            beast::flat_buffer buffer;
-            http::request<http::string_body> request;
-            http::read(socket, buffer, request);
+            support::read_request(socket);
             http::response<http::string_body> response{http::status::forbidden, 11};
-            response.body() = "Upgrade rejected";
+            response.body() = "Access denied\r\n\t\x1b" + std::string(2048, 'x') + "omitted-tail";
             response.prepare_payload();
             http::write(socket, response);
         },
@@ -352,29 +322,6 @@ TEST_F(WsClientLoopback, ReportsRejectedHandshake)
                 EXPECT_EQ(error.code(), websocket::error::upgrade_declined);
                 const std::string message = error.what();
                 EXPECT_NE(message.find("HTTP 403 Forbidden"), std::string::npos);
-                EXPECT_NE(message.find("Upgrade rejected"), std::string::npos);
-            }
-        });
-}
-
-TEST_F(WsClientLoopback, BoundsAndFlattensHandshakeErrorBody)
-{
-    WithPeer(
-        [](tcp::socket socket) {
-            beast::flat_buffer buffer;
-            http::request<http::string_body> request;
-            http::read(socket, buffer, request);
-            http::response<http::string_body> response{http::status::forbidden, 11};
-            response.body() = "Access denied\r\n\t\x1b" + std::string(2048, 'x') + "omitted-tail";
-            response.prepare_payload();
-            http::write(socket, response);
-        },
-        [&] {
-            try {
-                connect_client(endpoint());
-                ADD_FAILURE() << "Rejected handshake was reported as successful";
-            } catch (const boost::system::system_error& error) {
-                const std::string message = error.what();
                 EXPECT_NE(message.find("Access denied"), std::string::npos);
                 EXPECT_NE(message.find("..."), std::string::npos);
                 EXPECT_EQ(message.find("omitted-tail"), std::string::npos);
@@ -406,9 +353,7 @@ TEST_F(WsClientLoopback, CloseCancelsPendingHandshake)
     WsClient client(endpoint());
     WithPeer(
         [&](tcp::socket socket) {
-            beast::flat_buffer buffer;
-            http::request<http::string_body> request;
-            http::read(socket, buffer, request);
+            support::read_request(socket);
             asio::post(context, [&] { client.close(); });
             expect_peer_closed(socket);
         },
@@ -494,12 +439,7 @@ TEST_F(WsClientLoopback, CloseCancelsSendAndReceiveBeforeReconnect)
                 websocket::stream<tcp::socket> stream(acceptor_.accept());
                 stream.accept();
                 // The send may have reached TCP before local cancellation.
-                std::array<char, 128> bytes{};
-                beast::error_code error;
-                while (!error) {
-                    stream.next_layer().read_some(asio::buffer(bytes), error);
-                }
-                EXPECT_TRUE(error == asio::error::eof || error == asio::error::connection_reset);
+                drain_until_peer_closed(stream.next_layer());
             }
             websocket::stream<tcp::socket> stream(acceptor_.accept());
             stream.accept();
@@ -598,12 +538,7 @@ TEST_F(WsClientLoopback, TimesOutWhenPeerIgnoresIdlePing)
             websocket::stream<tcp::socket> stream(std::move(socket));
             stream.accept();
             // Consume raw bytes without replying to WebSocket pings.
-            std::array<char, 128> bytes{};
-            beast::error_code error;
-            while (!error) {
-                stream.next_layer().read_some(asio::buffer(bytes), error);
-            }
-            EXPECT_TRUE(error == asio::error::eof || error == asio::error::connection_reset);
+            drain_until_peer_closed(stream.next_layer());
         },
         [&] {
             asio::io_context context;

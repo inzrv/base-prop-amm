@@ -56,9 +56,11 @@ TEST(GatewayReconnect, SaturatesWithoutOverflowAtTheDurationLimit)
 
 TEST(GatewayWsFailure, ClassifiesFatalTransportFailures)
 {
-    const std::array<boost::system::error_code, 4> errors{
+    const std::array<boost::system::error_code, 6> errors{
         asio::error::operation_aborted,
         beast::websocket::error::upgrade_declined,
+        beast::websocket::error::bad_sec_accept,
+        beast::websocket::error::bad_frame_payload,
         beast::websocket::error::message_too_big,
         boost::system::error_code{1, asio::error::get_ssl_category()},
     };

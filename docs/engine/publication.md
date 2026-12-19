@@ -1,13 +1,15 @@
 # Price publication
 
-Set `publication.pool` to publish an executable ETH/USDC bid and ask to
-[FixedPricePool](../contracts/fixed-price-pool.md#local-anvil-configuration).
-The pool checks volume and expiry on-chain. Both publication modes use the
-same transaction lifecycle.
+The default `"publication": null` keeps the engine in observation mode.
+When signing is enabled, both contract targets use the same transaction
+lifecycle.
 
-Without `publication.pool`, the engine publishes the midpoint through
-[`PriceFeed.updatePrice(uint256)`](../contracts/price-feed.md). It uses exact
-decimal arithmetic and rounds down to the contract's eight decimal places.
+- Set `publication.pool` to publish an executable ETH/USDC bid and ask to
+  [FixedPricePool](../contracts/fixed-price-pool.md#local-anvil-configuration).
+  The pool checks volume and expiry on-chain.
+- Omit `pool` from the publication object to publish the midpoint through
+  [`PriceFeed.updatePrice(uint256)`](../contracts/price-feed.md). The engine
+  uses exact decimal arithmetic and rounds down to eight decimal places.
 
 ```text
 scaled_price = floor((bid + ask) / 2 * 10^8)
@@ -19,9 +21,8 @@ Binance pair directly without currency conversion.
 
 ## Local Anvil configuration
 
-The default `publication` value is `null`, which keeps the engine in observation
-mode. To enable signing, start the [local fork](../getting-started/development.md)
-and create a copy of `offchain/market-maker/config.json` inside `dev`.
+To try `PriceFeed`, start the [local fork](../getting-started/development.md)
+and copy `offchain/market-maker/config.json` inside `dev`.
 
 ```sh
 cp offchain/market-maker/config.json build/local-publication.json
@@ -94,8 +95,10 @@ instance.
 ## Transaction lifecycle
 
 1. **Submit** a fresh quote when no update is outstanding. The engine reads
-   the account nonce at the processed block and uses the node's `pending`
-   nonce for the new transaction.
+   the account nonce at the processed block and compares it with `pending`.
+   If they disagree, the engine waits for a new head and rechecks the
+   contract before signing. This avoids queuing a second update behind an
+   untracked transaction.
 2. **Replace** a pending transaction at most once per later block if the
    block nonce still matches and the quote update ID has increased. The
    engine keeps the nonce and increases both EIP-1559 fee fields independently
@@ -112,7 +115,7 @@ transaction winning after the node accepted its replacement.
 
 ## Failure handling
 
-The engine saves the signed bytes and hash before each submission. A lost
+The engine records the transaction hash and quote ID before submitting. A lost
 response leaves the outcome uncertain, so the engine keeps all attempts
 eligible for confirmation. It does the same for `nonce too low` or
 `replacement transaction underpriced` during replacement. Every submitted
@@ -120,12 +123,16 @@ replacement counts toward the limit. Other node rejections and invalid
 responses stop the engine.
 
 A reverted transaction stops the engine unless it was a pool update included
-at or after its deadline. In that case the engine records the consumed nonce
-and waits for a newer quote. If the receipt arrives late, the engine checks
-the timestamp of the actual inclusion block.
+at or after its deadline. In that case the engine remembers the expired
+update ID even if a later read of the pool returns an older ID. It waits
+for a newer quote. If the receipt arrives late, the engine checks the
+timestamp of the actual inclusion block.
 
 `max_quote_age_ms` applies at submission. An older attempt can still be mined.
 If all attempts disappear from the pool after the limit, the engine keeps waiting.
+
+If the server closes HTTP after a complete response, the next RPC opens a
+new connection. The client never automatically replays a failed RPC.
 
 Pending state exists only in memory. The engine has no reorg recovery or
 confirmation depth. Reconcile outstanding transactions before restarting.

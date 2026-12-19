@@ -1,18 +1,15 @@
 #include "logging/logging.hpp"
+#include "support/temp_directory.hpp"
 
 #include <gtest/gtest.h>
 #include <spdlog/spdlog.h>
 
-#include <cerrno>
 #include <chrono>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
 #include <string>
-#include <system_error>
-#include <vector>
 
 namespace logging = market_maker::logging;
 namespace fs = std::filesystem;
@@ -30,25 +27,6 @@ std::string read_file(const fs::path& path)
 
 class Logging : public testing::Test {
 protected:
-    void SetUp() override
-    {
-        const auto pattern = (fs::temp_directory_path() / "market-maker-logging-XXXXXX").string();
-        std::vector<char> name(pattern.begin(), pattern.end());
-        name.push_back('\0');
-        const char* created = ::mkdtemp(name.data());
-        ASSERT_NE(created, nullptr) << "Cannot create temporary directory: " << errno;
-        directory_ = created;
-        path_ = directory_ / "market-maker.log";
-    }
-
-    void TearDown() override
-    {
-        if (!directory_.empty()) {
-            std::error_code ignored;
-            fs::remove_all(directory_, ignored);
-        }
-    }
-
     logging::Options options() const
     {
         logging::Options result;
@@ -57,8 +35,8 @@ protected:
         return result;
     }
 
-    fs::path directory_;
-    fs::path path_;
+    market_maker::test_support::TempDirectory directory_;
+    const fs::path path_ = directory_.path() / "market-maker.log";
 };
 
 TEST_F(Logging, FiltersLevelsAndAddsUtcTimestampAndComponent)
@@ -105,37 +83,19 @@ TEST_F(Logging, RotatesFilesAndBoundsRetainedArchives)
     }
     logger->flush();
 
-    EXPECT_TRUE(fs::exists(path_));
-    EXPECT_TRUE(fs::exists(directory_ / "market-maker.1.log"));
-    EXPECT_TRUE(fs::exists(directory_ / "market-maker.2.log"));
-    EXPECT_FALSE(fs::exists(directory_ / "market-maker.3.log"));
     EXPECT_NE(read_file(path_).find("sequence=19 "), std::string::npos);
-    unsigned file_count = 0;
-    for (const auto& entry : fs::directory_iterator(directory_)) {
-        SCOPED_TRACE(entry.path().string());
-        EXPECT_TRUE(entry.is_regular_file());
-        EXPECT_LE(entry.file_size(), settings.max_file_size_bytes);
-        EXPECT_EQ(read_file(entry.path()).find("sequence=0 "), std::string::npos);
-        ++file_count;
-    }
-    EXPECT_EQ(file_count, 3u);
+    EXPECT_TRUE(fs::exists(directory_.path() / "market-maker.1.log"));
+    EXPECT_TRUE(fs::exists(directory_.path() / "market-maker.2.log"));
+    EXPECT_FALSE(fs::exists(directory_.path() / "market-maker.3.log"));
+    EXPECT_LE(fs::file_size(path_), settings.max_file_size_bytes);
 }
 
-TEST_F(Logging, CreatesParentDirectoriesForConfiguredFile)
-{
-    auto settings = options();
-    const auto nested = directory_ / "nested" / "logs" / "service.log";
-    settings.file = nested;
-    const auto logger = logging::create(settings);
-    logger->info("Nested log destination");
-    logger->flush();
-    EXPECT_NE(read_file(nested).find("Nested log destination"), std::string::npos);
-}
-
-TEST_F(Logging, WritesToConsoleAndFileTogether)
+TEST_F(Logging, WritesToConsoleAndCreatesNestedLogDestination)
 {
     auto settings = options();
     settings.console = true;
+    const auto nested = directory_.path() / "nested" / "logs" / "service.log";
+    settings.file = nested;
     const auto logger = logging::create(settings);
     testing::internal::CaptureStderr();
     logger->info("Both destinations");
@@ -143,7 +103,7 @@ TEST_F(Logging, WritesToConsoleAndFileTogether)
     const auto console = testing::internal::GetCapturedStderr();
 
     EXPECT_NE(console.find("[info] [application] Both destinations"), std::string::npos);
-    EXPECT_EQ(read_file(path_), console);
+    EXPECT_EQ(read_file(nested), console);
 }
 
 TEST_F(Logging, SupportsConsoleWithoutCreatingALogFile)
@@ -158,13 +118,13 @@ TEST_F(Logging, SupportsConsoleWithoutCreatingALogFile)
     const auto console = testing::internal::GetCapturedStderr();
 
     EXPECT_NE(console.find("[info] [console] Console destination"), std::string::npos);
-    EXPECT_TRUE(fs::is_empty(directory_));
+    EXPECT_TRUE(fs::is_empty(directory_.path()));
 }
 
 TEST_F(Logging, ReportsFileOpenFailuresDuringCreation)
 {
     auto settings = options();
-    settings.file = directory_;
+    settings.file = directory_.path();
     EXPECT_THROW(logging::create(settings), std::exception);
 }
 

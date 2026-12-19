@@ -14,7 +14,6 @@
 #include <cassert>
 #include <stdexcept>
 #include <string_view>
-#include <type_traits>
 
 namespace market_maker::network {
 namespace {
@@ -22,7 +21,6 @@ namespace {
 namespace asio = boost::asio;
 namespace beast = boost::beast;
 namespace http = beast::http;
-namespace ssl = asio::ssl;
 
 void validate(const Endpoint& endpoint, const HttpClientOptions& options)
 {
@@ -73,7 +71,7 @@ void validate(const HttpRequest& message)
 
 } // namespace
 
-void HttpClient::State::check_can_begin(Operation operation) const
+void HttpClient::State::begin(Operation operation)
 {
     if (operation == Operation::connect) {
         if (phase_ != Phase::disconnected) {
@@ -87,11 +85,6 @@ void HttpClient::State::check_can_begin(Operation operation) const
             throw boost::system::system_error(asio::error::not_connected);
         }
     }
-}
-
-void HttpClient::State::begin(Operation operation)
-{
-    check_can_begin(operation);
     phase_ = operation == Operation::connect ? Phase::connecting : Phase::requesting;
 }
 
@@ -132,65 +125,29 @@ bool HttpClient::is_connected() const noexcept
     return state_.is_connected();
 }
 
-void HttpClient::close_transport()
+void HttpClient::close()
 {
-    if (plain_stream_) {
-        plain_stream_->close();
-    }
-    if (tls_stream_) {
-        beast::get_lowest_layer(*tls_stream_).close();
+    state_.close();
+    if (auto* plain = std::get_if<PlainStream>(&stream_)) {
+        plain->close();
+    } else if (auto* tls = std::get_if<TlsStream>(&stream_)) {
+        beast::get_lowest_layer(*tls).close();
     }
     if (resolver_) {
         resolver_->cancel();
     }
-}
-
-void HttpClient::reset_connection()
-{
-    close_transport();
-    tls_stream_.reset();
-    plain_stream_.reset();
-    tls_context_.reset();
-    resolver_.reset();
-    buffer_.consume(buffer_.size());
-}
-
-void HttpClient::close()
-{
-    state_.close();
-    close_transport();
     // Composed operations retain stream/buffer references until they complete.
     if (!state_.has_pending_operation()) {
         reset_connection();
     }
 }
 
-void HttpClient::check_result(const boost::system::error_code& error) const
+void HttpClient::reset_connection()
 {
-    if (state_.is_closed()) {
-        throw boost::system::system_error(asio::error::operation_aborted);
-    }
-    if (error) {
-        throw boost::system::system_error(error);
-    }
-}
-
-template <typename Stream>
-asio::awaitable<void> HttpClient::establish(Stream& stream,
-                                            const Tcp::resolver::results_type& addresses)
-{
-    boost::system::error_code error;
-    auto& transport = beast::get_lowest_layer(stream);
-    transport.expires_after(options_.connect_timeout);
-    co_await transport.async_connect(addresses, asio::redirect_error(asio::use_awaitable, error));
-    check_result(error);
-    if constexpr (std::is_same_v<Stream, TlsStream>) {
-        transport.expires_after(options_.connect_timeout);
-        co_await stream.async_handshake(ssl::stream_base::client,
-                                        asio::redirect_error(asio::use_awaitable, error));
-        check_result(error);
-    }
-    transport.expires_never();
+    stream_.emplace<std::monostate>();
+    tls_context_.reset();
+    resolver_.reset();
+    buffer_.consume(buffer_.size());
 }
 
 asio::awaitable<void> HttpClient::connect() &
@@ -198,21 +155,22 @@ asio::awaitable<void> HttpClient::connect() &
     state_.begin(Operation::connect);
     try {
         validate(endpoint_, options_);
-        reset_connection();
         const auto executor = co_await asio::this_coro::executor;
         resolver_.emplace(executor);
         boost::system::error_code error;
         const auto addresses = co_await resolver_->async_resolve(
             endpoint_.host, endpoint_.port, asio::redirect_error(asio::use_awaitable, error));
-        check_result(error);
+        detail::check_result(state_.is_closed(), error);
         if (endpoint_.tls) {
             tls_context_.emplace(detail::make_tls_context());
-            auto& stream = tls_stream_.emplace(executor, *tls_context_);
+            auto& stream = stream_.emplace<TlsStream>(executor, *tls_context_);
             detail::configure_tls_peer(stream, endpoint_.host);
-            co_await establish(stream, addresses);
+            co_await detail::establish_transport(stream, addresses, options_.connect_timeout,
+                                                 state_);
         } else {
-            auto& stream = plain_stream_.emplace(executor);
-            co_await establish(stream, addresses);
+            auto& stream = stream_.emplace<PlainStream>(executor);
+            co_await detail::establish_transport(stream, addresses, options_.connect_timeout,
+                                                 state_);
         }
     } catch (...) {
         close();
@@ -232,7 +190,7 @@ asio::awaitable<HttpResponse> HttpClient::exchange(Stream& stream,
     // One deadline covers the complete write and final response, including 1xx.
     transport.expires_after(options_.request_timeout);
     co_await http::async_write(stream, message, asio::redirect_error(asio::use_awaitable, error));
-    check_result(error);
+    detail::check_result(state_.is_closed(), error);
 
     for (;;) {
         http::response_parser<http::string_body> parser;
@@ -241,7 +199,7 @@ asio::awaitable<HttpResponse> HttpClient::exchange(Stream& stream,
         co_await http::async_read(stream, buffer_, parser,
                                   asio::redirect_error(asio::use_awaitable, error));
         // In particular, never reinterpret TLS stream_truncated as HTTP EOF.
-        check_result(error);
+        detail::check_result(state_.is_closed(), error);
         // The parser retains the HEAD request's body-skipping context.
         const bool keep_alive = parser.keep_alive();
         auto response = parser.release();
@@ -254,8 +212,9 @@ asio::awaitable<HttpResponse> HttpClient::exchange(Stream& stream,
             continue;
         }
         transport.expires_never();
-        if (!keep_alive) {
-            // The complete response is usable even though the connection is not.
+        // This client never pipelines. Bytes after the final response cannot
+        // belong to a future request, so do not reuse that connection.
+        if (!keep_alive || buffer_.size() != 0) {
             close();
         }
         HttpResponse result;
@@ -268,7 +227,6 @@ asio::awaitable<HttpResponse> HttpClient::exchange(Stream& stream,
 
 asio::awaitable<HttpResponse> HttpClient::request(HttpRequest message) &
 {
-    state_.check_can_begin(Operation::request);
     validate(message);
     http::request<http::string_body> outgoing{message.method, endpoint_.target, 11};
     for (const auto& field : message.headers) {
@@ -282,14 +240,10 @@ asio::awaitable<HttpResponse> HttpClient::request(HttpRequest message) &
     HttpResponse response;
     state_.begin(Operation::request);
     try {
-        if (tls_stream_) {
-            auto& stream = *tls_stream_;
-            response = co_await exchange(stream, std::move(outgoing));
-        } else if (plain_stream_) {
-            auto& stream = *plain_stream_;
-            response = co_await exchange(stream, std::move(outgoing));
+        if (auto* tls = std::get_if<TlsStream>(&stream_)) {
+            response = co_await exchange(*tls, std::move(outgoing));
         } else {
-            throw boost::system::system_error(asio::error::not_connected);
+            response = co_await exchange(std::get<PlainStream>(stream_), std::move(outgoing));
         }
     } catch (...) {
         close();

@@ -1,4 +1,5 @@
 #include "network/detail/connection.hpp"
+#include "network/endpoint.hpp"
 
 #include <gtest/gtest.h>
 
@@ -6,11 +7,33 @@
 
 #include <openssl/ssl.h>
 
+#include <stdexcept>
+#include <string>
+
 namespace asio = boost::asio;
 namespace beast = boost::beast;
 namespace detail = market_maker::network::detail;
 
 namespace {
+
+TEST(ConnectionHelpers, ValidatesEndpointFields)
+{
+    using market_maker::network::validate_endpoint;
+    EXPECT_NO_THROW(validate_endpoint({"::1", "443", "/ws?pair=ETHUSDC"}, "test"));
+    for (const std::string host : {"", "bad host", "host\r\nInjected: value", "[::1]",
+                                   "example.com:443", "127.0.0.1:8545", "bad::address"}) {
+        SCOPED_TRACE(host);
+        EXPECT_THROW(validate_endpoint({host, "80", "/"}, "test"), std::invalid_argument);
+    }
+    for (const std::string port : {"", "abc", "0", "65536", "-1"}) {
+        SCOPED_TRACE(port);
+        EXPECT_THROW(validate_endpoint({"localhost", port, "/"}, "test"), std::invalid_argument);
+    }
+    for (const std::string target : {"", "rpc", "/bad path", "/rpc#fragment", "/rpc\r\n"}) {
+        SCOPED_TRACE(target);
+        EXPECT_THROW(validate_endpoint({"localhost", "80", target}, "test"), std::invalid_argument);
+    }
+}
 
 TEST(ConnectionHelpers, FormatsHostHeader)
 {

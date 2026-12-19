@@ -12,6 +12,9 @@ namespace market_maker::chains::base::detail {
 
 std::string subscription_request();
 
+std::uint64_t quantity_field(const boost::json::object& object, const char* field);
+evm::Hash hash_field(const boost::json::object& object, const char* field);
+
 // Validate a JSON-RPC response and return its owning result (including null).
 // Node errors throw RpcError with code/message/data; malformed responses throw
 // std::runtime_error. Request IDs must be matching unsigned 64-bit integers.

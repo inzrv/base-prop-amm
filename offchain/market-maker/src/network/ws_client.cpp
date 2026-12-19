@@ -13,14 +13,12 @@
 
 #include <cassert>
 #include <stdexcept>
-#include <type_traits>
 
 namespace market_maker::network {
 namespace {
 
 namespace asio = boost::asio;
 namespace beast = boost::beast;
-namespace ssl = asio::ssl;
 namespace websocket = beast::websocket;
 
 void validate(const Endpoint& endpoint, const WsClientOptions& options)
@@ -115,13 +113,12 @@ void WsClient::close()
     // leaves the WebSocket idle timer running, so disable its timers too.
     const websocket::stream_base::timeout disabled_timeouts{websocket::stream_base::none(),
                                                             websocket::stream_base::none(), false};
-    if (plain_stream_) {
-        beast::get_lowest_layer(*plain_stream_).close();
-        plain_stream_->set_option(disabled_timeouts);
-    }
-    if (tls_stream_) {
-        beast::get_lowest_layer(*tls_stream_).close();
-        tls_stream_->set_option(disabled_timeouts);
+    if (auto* plain = std::get_if<PlainStream>(&stream_)) {
+        beast::get_lowest_layer(*plain).close();
+        plain->set_option(disabled_timeouts);
+    } else if (auto* tls = std::get_if<TlsStream>(&stream_)) {
+        beast::get_lowest_layer(*tls).close();
+        tls->set_option(disabled_timeouts);
     }
     if (resolver_) {
         resolver_->cancel();
@@ -141,22 +138,11 @@ websocket::close_reason WsClient::close_reason() const
 void WsClient::reset_connection()
 {
     // State::begin(connect) ensures the previous connection has fully closed.
-    tls_stream_.reset();
-    plain_stream_.reset();
+    stream_.emplace<std::monostate>();
     tls_context_.reset();
     resolver_.reset();
     receive_buffer_.consume(receive_buffer_.size());
     close_reason_ = {};
-}
-
-void WsClient::check_result(const boost::system::error_code& error) const
-{
-    if (state_.is_closed()) {
-        throw boost::system::system_error(asio::error::operation_aborted);
-    }
-    if (error) {
-        throw boost::system::system_error(error);
-    }
 }
 
 template <typename Stream>
@@ -164,19 +150,8 @@ asio::awaitable<void> WsClient::handshake(Stream& stream,
                                           const Tcp::resolver::results_type& addresses)
 {
     boost::system::error_code error;
-    beast::get_lowest_layer(stream).expires_after(options_.connect_timeout);
-    co_await beast::get_lowest_layer(stream).async_connect(
-        addresses, asio::redirect_error(asio::use_awaitable, error));
-    check_result(error);
-
-    if constexpr (std::is_same_v<Stream, TlsStream>) {
-        beast::get_lowest_layer(stream).expires_after(options_.connect_timeout);
-        co_await stream.next_layer().async_handshake(
-            ssl::stream_base::client, asio::redirect_error(asio::use_awaitable, error));
-        check_result(error);
-    }
-
-    beast::get_lowest_layer(stream).expires_never();
+    co_await detail::establish_transport(stream.next_layer(), addresses, options_.connect_timeout,
+                                         state_);
     auto timeouts = websocket::stream_base::timeout::suggested(beast::role_type::client);
     timeouts.handshake_timeout = options_.connect_timeout;
     timeouts.idle_timeout = options_.idle_timeout;
@@ -191,7 +166,7 @@ asio::awaitable<void> WsClient::handshake(Stream& stream,
     if (!state_.is_closed() && error == websocket::error::upgrade_declined) {
         throw boost::system::system_error(error, handshake_error(response));
     }
-    check_result(error);
+    detail::check_result(state_.is_closed(), error);
 }
 
 asio::awaitable<void> WsClient::connect() &
@@ -205,15 +180,15 @@ asio::awaitable<void> WsClient::connect() &
         boost::system::error_code error;
         const auto addresses = co_await resolver_->async_resolve(
             endpoint_.host, endpoint_.port, asio::redirect_error(asio::use_awaitable, error));
-        check_result(error);
+        detail::check_result(state_.is_closed(), error);
 
         if (endpoint_.tls) {
             tls_context_.emplace(detail::make_tls_context());
-            auto& stream = tls_stream_.emplace(executor, *tls_context_);
+            auto& stream = stream_.emplace<TlsStream>(executor, *tls_context_);
             detail::configure_tls_peer(stream.next_layer(), endpoint_.host);
             co_await handshake(stream, addresses);
         } else {
-            auto& stream = plain_stream_.emplace(executor);
+            auto& stream = stream_.emplace<PlainStream>(executor);
             co_await handshake(stream, addresses);
         }
     } catch (...) {
@@ -229,20 +204,17 @@ asio::awaitable<void> WsClient::send(std::string payload, bool binary) &
     state_.begin(Operation::send);
     try {
         boost::system::error_code error;
-        if (tls_stream_) {
-            tls_stream_->binary(binary);
-            co_await tls_stream_->async_write(asio::buffer(payload),
-                                              asio::redirect_error(asio::use_awaitable, error));
+        if (auto* tls = std::get_if<TlsStream>(&stream_)) {
+            tls->binary(binary);
+            co_await tls->async_write(asio::buffer(payload),
+                                      asio::redirect_error(asio::use_awaitable, error));
         } else {
-            if (!plain_stream_) {
-                throw std::logic_error("Connected WebSocket client has no stream");
-            }
-            auto& stream = plain_stream_.value();
+            auto& stream = std::get<PlainStream>(stream_);
             stream.binary(binary);
             co_await stream.async_write(asio::buffer(payload),
                                         asio::redirect_error(asio::use_awaitable, error));
         }
-        check_result(error);
+        detail::check_result(state_.is_closed(), error);
     } catch (...) {
         close();
         state_.finish(Operation::send);
@@ -257,29 +229,22 @@ asio::awaitable<std::optional<WsMessage>> WsClient::receive() &
     std::optional<WsMessage> result;
     try {
         boost::system::error_code error;
-        bool binary;
-        if (tls_stream_) {
-            co_await tls_stream_->async_read(receive_buffer_,
-                                             asio::redirect_error(asio::use_awaitable, error));
-            binary = tls_stream_->got_binary();
+        auto* tls = std::get_if<TlsStream>(&stream_);
+        if (tls) {
+            co_await tls->async_read(receive_buffer_,
+                                     asio::redirect_error(asio::use_awaitable, error));
         } else {
-            if (!plain_stream_) {
-                throw std::logic_error("Connected WebSocket client has no stream");
-            }
-            auto& stream = plain_stream_.value();
+            auto& stream = std::get<PlainStream>(stream_);
             co_await stream.async_read(receive_buffer_,
                                        asio::redirect_error(asio::use_awaitable, error));
-            binary = stream.got_binary();
         }
         if (!state_.is_closed() && error == websocket::error::closed) {
-            if (tls_stream_) {
-                close_reason_ = tls_stream_->reason();
-            } else if (plain_stream_) {
-                close_reason_ = plain_stream_->reason();
-            }
+            close_reason_ = tls ? tls->reason() : std::get<PlainStream>(stream_).reason();
             close();
         } else {
-            check_result(error);
+            detail::check_result(state_.is_closed(), error);
+            const bool binary =
+                tls ? tls->got_binary() : std::get<PlainStream>(stream_).got_binary();
             result.emplace(WsMessage{beast::buffers_to_string(receive_buffer_.data()), binary});
             receive_buffer_.consume(receive_buffer_.size());
         }

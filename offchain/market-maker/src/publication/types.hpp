@@ -1,7 +1,6 @@
 #pragma once
 
 #include "evm/types.hpp"
-#include "market_data/events.hpp"
 #include "fees.hpp"
 
 #include <chrono>
@@ -11,11 +10,9 @@
 namespace market_maker::publication {
 
 struct TransactionAttempt {
-    // Both values are 0x-prefixed hex. Compute the hash from the signed bytes
-    // and retain this record before awaiting the submission RPC.
+    // Retain the hash before awaiting the node's response, even if it is lost.
     evm::Hash transaction_hash;
-    evm::HexData signed_transaction;
-    market_data::QuoteUpdate source_quote;
+    std::uint64_t update_id = 0;
     Fees fees;
     evm::BlockNumber submitted_at_block = 0;
     // Each replacement has its own deadline. A midpoint update never expires on chain.

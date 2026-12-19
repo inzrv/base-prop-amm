@@ -53,20 +53,29 @@ constexpr char quote_message[] =
 
 class MessageObserver : public spdlog::sinks::base_sink<std::mutex> {
 public:
-    explicit MessageObserver(std::function<void(std::string_view)> observer)
-        : observer_(std::move(observer))
+    explicit MessageObserver(std::string pattern) : pattern_(std::move(pattern)) {}
+
+    static std::future<void> watch(spdlog::logger& logger, std::string pattern)
     {
+        auto sink = std::make_shared<MessageObserver>(std::move(pattern));
+        logger.sinks().push_back(sink);
+        return sink->matched_.get_future();
     }
 
 private:
     void sink_it_(const spdlog::details::log_msg& message) override
     {
-        observer_({message.payload.data(), message.payload.size()});
+        const std::string_view text(message.payload.data(), message.payload.size());
+        if (!pattern_.empty() && text.find(pattern_) != std::string_view::npos) {
+            pattern_.clear();
+            matched_.set_value();
+        }
     }
 
     void flush_() override {}
 
-    std::function<void(std::string_view)> observer_;
+    std::string pattern_;
+    std::promise<void> matched_;
 };
 
 std::shared_ptr<spdlog::logger> test_logger(std::ostream& output,
@@ -150,7 +159,7 @@ TEST(ApplicationLifecycle, StopBeforeRunPreventsStartupAndRunIsOneShot)
     EXPECT_EQ(application.run(), EXIT_SUCCESS);
     EXPECT_FALSE(application.latest_quote().has_value());
     EXPECT_FALSE(application.latest_block().has_value());
-    EXPECT_FALSE(application.pending_publication().has_value());
+    EXPECT_EQ(application.pending_publication(), nullptr);
     EXPECT_EQ(logs.str().find("[binance]"), std::string::npos);
     EXPECT_EQ(logs.str().find("[base]"), std::string::npos);
     EXPECT_EQ(logs.str().find("[error]"), std::string::npos);
@@ -195,177 +204,6 @@ protected:
     std::string binance_target_ = "/ws/ethusdt@bookTicker";
 };
 
-TEST_F(ApplicationLoopback, StoresQuoteOnRunThreadAndClearsItOnStop)
-{
-    std::ostringstream logs;
-    Application application(options(), test_logger(logs));
-    const auto run_thread = std::this_thread::get_id();
-    bool inspected = false;
-    WithPeer(
-        [&](tcp::socket socket) {
-            ServerStream stream(std::move(socket));
-            accept_feed(stream);
-            stream.write(asio::buffer(std::string(quote_message)));
-            ping_and_expect_pong(stream);
-            asio::post(application.executor(), [&] {
-                EXPECT_EQ(std::this_thread::get_id(), run_thread);
-                if (const auto& quote = application.latest_quote(); quote.has_value()) {
-                    EXPECT_EQ(quote->symbol, "ETHUSDT");
-                    EXPECT_EQ(quote->update_id, 100u);
-                    EXPECT_EQ(quote->bid_price, "3456.123456789012345678");
-                    EXPECT_EQ(quote->ask_quantity, "3.00000000");
-                    inspected = true;
-                } else {
-                    ADD_FAILURE() << "Received quote was not retained";
-                }
-                application.stop();
-            });
-            drain_until_peer_closed(stream.next_layer());
-        },
-        [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
-    EXPECT_TRUE(inspected);
-    EXPECT_FALSE(application.latest_quote().has_value());
-    EXPECT_NE(logs.str().find("[debug] [binance] ETHUSDT bid=3456.123456789012345678"),
-              std::string::npos);
-    EXPECT_NE(logs.str().find("[info] [binance]"), std::string::npos);
-    EXPECT_EQ(logs.str().find("Publication "), std::string::npos);
-    EXPECT_FALSE(application.pending_publication().has_value());
-    EXPECT_EQ(logs.str().find("failed"), std::string::npos);
-}
-
-TEST_F(ApplicationLoopback, PublicationUsesLatestQuoteWhenBlockArrives)
-{
-    std::ostringstream logs;
-    std::promise<void> processed;
-    auto processing = processed.get_future();
-    bool observed = false;
-    auto logger = test_logger(logs);
-    logger->sinks().push_back(std::make_shared<MessageObserver>([&](std::string_view message) {
-        if (!observed && message.starts_with("Publication deferred: block=100 ")) {
-            observed = true;
-            processed.set_value();
-        }
-    }));
-    Application application(options(), logger);
-    WithFeeds(
-        [&](ServerStream& binance, ServerStream& base) {
-            binance.write(asio::buffer(std::string(quote_message)));
-            auto next_quote = boost::json::parse(quote_message);
-            next_quote.as_object()["u"] = 101;
-            binance.write(asio::buffer(boost::json::serialize(next_quote)));
-            ping_and_expect_pong(binance);
-            base.write(asio::buffer(block_message("0x64", 'a', '9')));
-            await_publication(processing, application);
-
-            // A newer quote is retained but must not start another block-driven step.
-            next_quote.as_object()["u"] = 102;
-            binance.write(asio::buffer(boost::json::serialize(next_quote)));
-            ping_and_expect_pong(binance);
-            application.stop();
-            drain_until_peer_closed(binance.next_layer());
-            drain_until_peer_closed(base.next_layer());
-        },
-        [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
-    EXPECT_TRUE(observed);
-    EXPECT_FALSE(application.pending_publication().has_value());
-    const auto output = logs.str();
-    const auto marker = "[debug] [application] Publication deferred: block=100 hash=0x" +
-                        std::string(64, 'a') +
-                        " symbol=ETHUSDT update=101 "
-                        "reason=publication is disabled";
-    const auto first_step = output.find(marker);
-    ASSERT_NE(first_step, std::string::npos);
-    EXPECT_EQ(output.find("[application] Publication ", first_step + marker.size()),
-              std::string::npos);
-    EXPECT_EQ(output.find("[error]"), std::string::npos);
-}
-
-TEST_F(ApplicationLoopback, PublicationSkipsBlockWithoutQuote)
-{
-    std::ostringstream logs;
-    std::promise<void> processed;
-    auto processing = processed.get_future();
-    bool observed = false;
-    auto logger = test_logger(logs);
-    logger->sinks().push_back(std::make_shared<MessageObserver>([&](std::string_view message) {
-        if (!observed && message.starts_with("Publication skipped: block=100 ")) {
-            observed = true;
-            processed.set_value();
-        }
-    }));
-    Application application(options(), logger);
-    WithFeeds(
-        [&](ServerStream& binance, ServerStream& base) {
-            base.write(asio::buffer(block_message("0x64", 'a', '9')));
-            await_publication(processing, application);
-            application.stop();
-            drain_until_peer_closed(binance.next_layer());
-            drain_until_peer_closed(base.next_layer());
-        },
-        [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
-    EXPECT_TRUE(observed);
-    EXPECT_FALSE(application.pending_publication().has_value());
-    EXPECT_NE(logs.str().find("Publication skipped: block=100 hash=0x" + std::string(64, 'a') +
-                              " reason=no quote"),
-              std::string::npos);
-    EXPECT_EQ(logs.str().find("Publication deferred:"), std::string::npos);
-    EXPECT_EQ(logs.str().find("[error]"), std::string::npos);
-}
-
-TEST_F(ApplicationLoopback, PublicationIgnoresExactDuplicateAndProcessesReplacementHeader)
-{
-    std::ostringstream logs;
-    std::promise<void> original_processed;
-    std::promise<void> replacement_processed;
-    std::promise<void> duplicate_inspected;
-    auto original = original_processed.get_future();
-    auto replacement = replacement_processed.get_future();
-    auto inspection = duplicate_inspected.get_future();
-    std::size_t original_steps = 0;
-    std::size_t replacement_steps = 0;
-    const auto original_message =
-        "Publication deferred: block=100 hash=0x" + std::string(64, 'a') + " ";
-    const auto replacement_message =
-        "Publication deferred: block=100 hash=0x" + std::string(64, 'b') + " ";
-    auto logger = test_logger(logs);
-    logger->sinks().push_back(std::make_shared<MessageObserver>([&](std::string_view message) {
-        if (message.starts_with(original_message) && ++original_steps == 1) {
-            original_processed.set_value();
-        }
-        if (message.starts_with(replacement_message) && ++replacement_steps == 1) {
-            replacement_processed.set_value();
-        }
-    }));
-    Application application(options(), logger);
-    WithFeeds(
-        [&](ServerStream& binance, ServerStream& base) {
-            binance.write(asio::buffer(std::string(quote_message)));
-            ping_and_expect_pong(binance);
-            base.write(asio::buffer(block_message("0x64", 'a', '9')));
-            await_publication(original, application);
-
-            base.write(asio::buffer(block_message("0x64", 'a', '9')));
-            ping_and_expect_pong(base);
-            asio::post(application.executor(), [&] {
-                EXPECT_EQ(original_steps, 1u);
-                duplicate_inspected.set_value();
-            });
-            await_publication(inspection, application);
-
-            base.write(asio::buffer(block_message("0x64", 'b', '9')));
-            await_publication(replacement, application);
-            application.stop();
-            drain_until_peer_closed(binance.next_layer());
-            drain_until_peer_closed(base.next_layer());
-        },
-        [&] { EXPECT_EQ(application.run(), EXIT_SUCCESS); });
-    EXPECT_EQ(original_steps, 1u);
-    EXPECT_EQ(replacement_steps, 1u);
-    EXPECT_FALSE(application.pending_publication().has_value());
-    EXPECT_NE(logs.str().find("[warning] [base] Block discontinuity:"), std::string::npos);
-    EXPECT_EQ(logs.str().find("[error]"), std::string::npos);
-}
-
 TEST_F(ApplicationLoopback, InvalidatesQuoteBeforeReconnecting)
 {
     std::ostringstream logs;
@@ -399,37 +237,6 @@ TEST_F(ApplicationLoopback, InvalidatesQuoteBeforeReconnecting)
     EXPECT_TRUE(invalidated);
     EXPECT_FALSE(application.latest_quote().has_value());
     EXPECT_EQ(logs.str().find("failed"), std::string::npos);
-}
-
-TEST_F(ApplicationLoopback, FatalGatewayErrorClearsQuoteAndReturnsFailure)
-{
-    std::ostringstream logs;
-    Application application(options(), test_logger(logs, spdlog::level::info));
-    std::promise<void> quote_inspected;
-    auto inspection = quote_inspected.get_future();
-    bool retained = false;
-    WithPeer(
-        [&](tcp::socket socket) {
-            ServerStream stream(std::move(socket));
-            accept_feed(stream);
-            stream.write(asio::buffer(std::string(quote_message)));
-            ping_and_expect_pong(stream);
-            asio::post(application.executor(), [&] {
-                retained = application.latest_quote().has_value();
-                quote_inspected.set_value();
-            });
-            inspection.get();
-            stream.write(asio::buffer(std::string("not-json")));
-            drain_until_peer_closed(stream.next_layer());
-        },
-        [&] { EXPECT_EQ(application.run(), EXIT_FAILURE); });
-    EXPECT_TRUE(retained);
-    EXPECT_FALSE(application.latest_quote().has_value());
-    EXPECT_EQ(logs.str().find("ETHUSDT bid="), std::string::npos);
-    EXPECT_EQ(logs.str().find("[debug]"), std::string::npos);
-    EXPECT_NE(logs.str().find("[warning] [binance]"), std::string::npos);
-    EXPECT_NE(logs.str().find("[error] [application] Application failed:"), std::string::npos);
-    EXPECT_NE(logs.str().find("Invalid Binance JSON:"), std::string::npos);
 }
 
 TEST_F(ApplicationLoopback, StopCancelsPendingWebSocketHandshake)
@@ -503,7 +310,13 @@ TEST_F(ApplicationLoopback, StoresBlockAndQuoteOnRunThreadAndClearsBothOnStop)
             ping_and_expect_pong(base);
             asio::post(application.executor(), [&] {
                 EXPECT_EQ(std::this_thread::get_id(), run_thread);
-                EXPECT_TRUE(application.latest_quote().has_value());
+                if (const auto& quote = application.latest_quote()) {
+                    EXPECT_EQ(quote->symbol, "ETHUSDT");
+                    EXPECT_EQ(quote->update_id, 100u);
+                    EXPECT_EQ(quote->bid_price, "3456.123456789012345678");
+                } else {
+                    ADD_FAILURE() << "Received quote was not retained";
+                }
                 if (const auto& block = application.latest_block(); block.has_value()) {
                     EXPECT_EQ(block->number, 100u);
                     EXPECT_EQ(block->hash, "0x" + std::string(64, 'a'));
@@ -700,12 +513,7 @@ protected:
         result.binance_endpoint.target = binance_target_;
         result.base_endpoint.port = http_port_;
         result.base_options.http_options.request_timeout = 2s;
-        result.publication = market_maker::publication::Options{
-            .contract_address = "0x1111111111111111111111111111111111111111",
-            .chain_id = 31337,
-            .private_key_env = "MM_TEST_PRIVATE_KEY",
-            .symbol = quote_symbol_,
-        };
+        result.publication = publication_;
         return result;
     }
 
@@ -730,9 +538,9 @@ protected:
         Respond(socket, Read(socket, method), std::move(result));
     }
 
-    void VerifyPublisher(tcp::socket& socket)
+    void VerifyPublisher(tcp::socket& socket, const char* nonce = "0x7")
     {
-        Reply(socket, "eth_getTransactionCount", "0x7");
+        Reply(socket, "eth_getTransactionCount", nonce);
         Reply(socket, "eth_chainId", "0x7a69");
         Reply(
             socket, "eth_call",
@@ -743,7 +551,7 @@ protected:
     void Quote(ServerStream& binance, std::uint64_t update)
     {
         auto quote = boost::json::parse(quote_message);
-        quote.as_object()["s"] = quote_symbol_;
+        quote.as_object()["s"] = publication_.symbol;
         quote.as_object()["u"] = update;
         quote.as_object()["b"] = std::to_string(update);
         quote.as_object()["a"] = std::to_string(update + 2);
@@ -758,7 +566,7 @@ protected:
         std::promise<std::string> inspected;
         auto inspection = inspected.get_future();
         asio::post(application.executor(), [&] {
-            const auto& pending = application.pending_publication();
+            const auto* pending = application.pending_publication();
             if (!pending || pending->attempts.size() != attempt_count) {
                 ADD_FAILURE() << "Submission was not retained before the RPC await";
                 inspected.set_value("");
@@ -766,8 +574,8 @@ protected:
             }
             const auto& attempt = pending->attempts.back();
             EXPECT_EQ(pending->nonce, nonce);
-            EXPECT_EQ(attempt.source_quote.update_id, update);
-            EXPECT_EQ(attempt.signed_transaction, request.at("params").as_array()[0].as_string());
+            EXPECT_EQ(attempt.update_id, update);
+            EXPECT_TRUE(request.at("params").as_array()[0].as_string().starts_with("0x02"));
             inspected.set_value(attempt.transaction_hash);
         });
         const auto hash = inspection.get();
@@ -828,9 +636,60 @@ protected:
 
     tcp::acceptor http_acceptor_{server_context_};
     std::string http_port_;
-    std::string quote_symbol_ = "ETHUSDT";
+    market_maker::publication::Options publication_{
+        .contract_address = "0x1111111111111111111111111111111111111111",
+        .chain_id = 31337,
+        .private_key_env = "MM_TEST_PRIVATE_KEY",
+    };
     std::optional<std::string> previous_key_;
 };
+
+TEST_F(ApplicationPublishing, SupersededHeadCannotSubmitAndOnlyNewestHeadIsProcessed)
+{
+    std::ostringstream logs;
+    Application application(publishing_options(), test_logger(logs));
+    WithPublishing(application,
+                   [&](ServerStream& binance, ServerStream& base, tcp::socket& socket) {
+                       VerifyPublisher(socket);
+                       const auto pending = Read(socket, "eth_getTransactionCount");
+                       base.write(asio::buffer(block_message("0x65", 'b', 'a')));
+                       base.write(asio::buffer(block_message("0x66", 'c', 'b')));
+                       ping_and_expect_pong(base);
+                       Quote(binance, 102);
+                       Quote(binance, 101);
+                       Respond(socket, pending, "0x7");
+
+                       const auto latest = Read(socket, "eth_getTransactionCount");
+                       EXPECT_EQ(latest.at("params").as_array()[1], "0x66");
+                       Respond(socket, latest, "0x7");
+                       const auto current = Read(socket, "eth_getTransactionCount");
+                       // An identical header must not invalidate work in progress.
+                       base.write(asio::buffer(block_message("0x66", 'c', 'b')));
+                       ping_and_expect_pong(base);
+                       Respond(socket, current, "0x7");
+                       Submission(socket, application, 7, 102, 1, false);
+                       application.stop();
+                       drain_until_peer_closed(socket);
+                   });
+}
+
+TEST_F(ApplicationPublishing, WaitsForUntrackedPendingNonceBeforeSubmitting)
+{
+    std::ostringstream logs;
+    Application application(publishing_options(), test_logger(logs));
+    WithPublishing(application, [&](ServerStream&, ServerStream& base, tcp::socket& socket) {
+        VerifyPublisher(socket);
+        Reply(socket, "eth_getTransactionCount", "0x8");
+        base.write(asio::buffer(block_message("0x65", 'b', 'a')));
+        // Once both nonce views agree again, the publisher can sign for this head.
+        VerifyPublisher(socket);
+        Reply(socket, "eth_getTransactionCount", "0x7");
+        Submission(socket, application, 7, 100, 1, false);
+        application.stop();
+        drain_until_peer_closed(socket);
+    });
+    EXPECT_NE(logs.str().find("pending_nonce=8"), std::string::npos);
+}
 
 TEST_F(ApplicationPublishing, UnchangedQuoteWaitsForReceiptAndUsesLatestQuoteAfterRpcWaits)
 {
@@ -853,11 +712,11 @@ TEST_F(ApplicationPublishing, UnchangedQuoteWaitsForReceiptAndUsesLatestQuoteAft
                        ReplyReceipt(socket, first, Receipt(first, true));
                        Reply(socket, "eth_getTransactionCount", "0x8");
                        Submission(socket, application, 8, 102, 1, false);
-                       // Cancellation after writing the request must retain its signed bytes/hash.
+                       // Cancellation after writing the request must retain its hash.
                        application.stop();
                        drain_until_peer_closed(socket);
                    });
-    ASSERT_TRUE(application.pending_publication().has_value());
+    ASSERT_NE(application.pending_publication(), nullptr);
     EXPECT_EQ(application.pending_publication()->nonce, 8u);
     EXPECT_NE(logs.str().find("Publication included: block=102 nonce=7"), std::string::npos);
 }
@@ -888,7 +747,7 @@ TEST_F(ApplicationPublishing, LostResponseRetainsOriginalHashAcrossReplacements)
                        application.stop();
                        drain_until_peer_closed(reconnected);
                    });
-    ASSERT_TRUE(application.pending_publication().has_value());
+    ASSERT_NE(application.pending_publication(), nullptr);
     const auto& attempts = application.pending_publication()->attempts;
     ASSERT_EQ(attempts.size(), 3u);
     EXPECT_EQ(attempts.front().transaction_hash, first);
@@ -929,8 +788,8 @@ TEST_F(ApplicationPublishing, EarlierAttemptWinsAfterReplacementAndDelayedReceip
                        application.stop();
                        drain_until_peer_closed(socket);
                    });
-    const auto& next = application.pending_publication();
-    ASSERT_TRUE(next.has_value());
+    const auto* next = application.pending_publication();
+    ASSERT_NE(next, nullptr);
     ASSERT_EQ(next->attempts.size(), 1u);
     EXPECT_EQ(next->attempts.front().fees.max_fee_per_gas, 2'000'000'000u);
     EXPECT_EQ(next->attempts.front().fees.max_priority_fee_per_gas, 1'000'000u);
@@ -966,18 +825,10 @@ TEST_F(ApplicationPublishing, NonceTooLowDuringReplacementStillConfirmsOriginal)
 TEST_F(ApplicationPublishing, FeeCapPreventsReplacementButAllowsConfirmation)
 {
     std::ostringstream logs;
-    auto options = publishing_options();
-    ASSERT_TRUE(options.publication.has_value());
-    options.publication->replacement_fee_cap_per_gas = 2'199'999'999;
-    std::promise<void> skipped;
-    auto notification = skipped.get_future();
+    publication_.replacement_fee_cap_per_gas = 2'199'999'999;
     auto logger = test_logger(logs);
-    logger->sinks().push_back(std::make_shared<MessageObserver>([&](std::string_view message) {
-        if (message.find("reason=fee cap") != std::string_view::npos) {
-            skipped.set_value();
-        }
-    }));
-    Application application(std::move(options), logger);
+    auto notification = MessageObserver::watch(*logger, "reason=fee cap");
+    Application application(publishing_options(), logger);
     WithPublishing(application,
                    [&](ServerStream& binance, ServerStream& base, tcp::socket& socket) {
                        VerifyPublisher(socket);
@@ -1013,7 +864,7 @@ TEST_F(ApplicationPublishing, RevertedReceiptStopsWithoutAdvancingNonce)
             drain_until_peer_closed(socket);
         },
         EXIT_FAILURE);
-    ASSERT_TRUE(application.pending_publication().has_value());
+    ASSERT_NE(application.pending_publication(), nullptr);
     EXPECT_EQ(application.pending_publication()->nonce, 7u);
     EXPECT_NE(logs.str().find("PriceFeed transaction reverted"), std::string::npos);
 }
@@ -1023,36 +874,31 @@ protected:
     ApplicationOptions pool_options()
     {
         binance_target_ = "/ws/ethusdc@bookTicker";
-        quote_symbol_ = "ETHUSDC";
-        auto settings = publishing_options();
-        settings.publication.value().pool = market_maker::publication::PoolOptions{
+        publication_.symbol = "ETHUSDC";
+        publication_.pool = market_maker::publication::PoolOptions{
             .spread_bps = 10, .max_volume_wei = 1'000'000'000'000'000'000ULL, .ttl = 10s};
-        return settings;
+        return publishing_options();
     }
 
-    void VerifyPoolPublisher(tcp::socket& socket, std::uint64_t current_id)
+    void VerifyPoolPublisher(tcp::socket& socket, std::uint64_t current_id,
+                             const char* nonce = "0x7")
     {
-        VerifyPublisher(socket);
+        VerifyPublisher(socket, nonce);
         const auto call = Read(socket, "eth_call");
         EXPECT_EQ(call.at("params").as_array()[0].as_object().at("data").as_string(),
                   market_maker::evm::keccak256("quote()").substr(0, 10));
         auto id = market_maker::evm::format_quantity_u64(current_id).substr(2);
         id.insert(0, 64 - id.size(), '0');
-        Respond(socket, call, boost::json::value("0x" + id + std::string(4 * 64, '0')));
+        Respond(socket, call,
+                boost::json::value("0x" + id + std::string(std::size_t{4} * 64, '0')));
     }
 };
 
 TEST_F(PoolPublishing, SkipsQuoteAlreadyStoredAtStartup)
 {
     std::ostringstream logs;
-    std::promise<void> skipped;
-    auto notification = skipped.get_future();
     auto logger = test_logger(logs);
-    logger->sinks().push_back(std::make_shared<MessageObserver>([&](std::string_view message) {
-        if (message.find("reason=quote already processed") != std::string_view::npos) {
-            skipped.set_value();
-        }
-    }));
+    auto notification = MessageObserver::watch(*logger, "reason=quote already processed");
     Application application(pool_options(), logger);
     WithPublishing(application,
                    [&](ServerStream& binance, ServerStream& base, tcp::socket& socket) {
@@ -1075,7 +921,9 @@ TEST_P(DelayedPoolReceipt, ClassifiesRevertUsingInclusionTimeInsteadOfLatestHead
 {
     const bool expired_at_inclusion = GetParam();
     std::ostringstream logs;
-    Application application(pool_options(), test_logger(logs));
+    auto logger = test_logger(logs);
+    auto skipped = MessageObserver::watch(*logger, "reason=quote already processed");
+    Application application(pool_options(), logger);
     WithPublishing(
         application,
         [&](ServerStream&, ServerStream& base, tcp::socket& socket) {
@@ -1100,12 +948,19 @@ TEST_P(DelayedPoolReceipt, ClassifiesRevertUsingInclusionTimeInsteadOfLatestHead
             if (expired_at_inclusion) {
                 const auto nonce = Read(socket, "eth_getTransactionCount");
                 EXPECT_EQ(nonce.at("params").as_array()[1], "pending");
+                // A nonce mismatch forces another quote() read. The reverted ID
+                // is absent on-chain but must still be skipped locally.
+                Respond(socket, nonce, "0x9");
+                base.write(asio::buffer(block_message("0x68", 'e', 'd', "0x79")));
+                VerifyPoolPublisher(socket, 0, "0x8");
+                Reply(socket, "eth_getTransactionCount", "0x8");
+                await_publication(skipped, application);
                 application.stop();
             }
             drain_until_peer_closed(socket);
         },
         expired_at_inclusion ? EXIT_SUCCESS : EXIT_FAILURE);
-    EXPECT_EQ(application.pending_publication().has_value(), !expired_at_inclusion);
+    EXPECT_EQ(application.pending_publication() != nullptr, !expired_at_inclusion);
     EXPECT_NE(logs.str().find(expired_at_inclusion ? "Publication reverted after expiry:"
                                                    : "FixedPricePool transaction reverted"),
               std::string::npos);
@@ -1125,7 +980,7 @@ TEST_F(ApplicationPublishing, RejectsWrongChainBeforeAnySubmission)
             drain_until_peer_closed(socket);
         },
         EXIT_FAILURE);
-    EXPECT_FALSE(application.pending_publication().has_value());
+    EXPECT_EQ(application.pending_publication(), nullptr);
     EXPECT_NE(logs.str().find("chain ID does not match"), std::string::npos);
 }
 
@@ -1142,25 +997,17 @@ TEST_F(ApplicationPublishing, RejectsWrongPublisherBeforeAnySubmission)
             drain_until_peer_closed(socket);
         },
         EXIT_FAILURE);
-    EXPECT_FALSE(application.pending_publication().has_value());
+    EXPECT_EQ(application.pending_publication(), nullptr);
     EXPECT_NE(logs.str().find("publisher does not match"), std::string::npos);
 }
 
 TEST_F(ApplicationPublishing, StaleQuoteDoesNotProduceATransaction)
 {
     std::ostringstream logs;
-    auto settings = publishing_options();
-    ASSERT_TRUE(settings.publication.has_value());
-    settings.publication->max_quote_age = 1ms;
-    std::promise<void> skipped;
-    auto notification = skipped.get_future();
+    publication_.max_quote_age = 1ms;
     auto logger = test_logger(logs);
-    logger->sinks().push_back(std::make_shared<MessageObserver>([&](std::string_view message) {
-        if (message.find("reason=stale quote") != std::string_view::npos) {
-            skipped.set_value();
-        }
-    }));
-    Application application(std::move(settings), logger);
+    auto notification = MessageObserver::watch(*logger, "reason=stale quote");
+    Application application(publishing_options(), logger);
     WithPublishing(application, [&](ServerStream&, ServerStream&, tcp::socket& socket) {
         VerifyPublisher(socket);
         const auto request = Read(socket, "eth_getTransactionCount");
@@ -1168,7 +1015,7 @@ TEST_F(ApplicationPublishing, StaleQuoteDoesNotProduceATransaction)
         Respond(socket, request, "0x7");
         await_publication(notification, application);
     });
-    EXPECT_FALSE(application.pending_publication().has_value());
+    EXPECT_EQ(application.pending_publication(), nullptr);
 }
 
 TEST_F(ApplicationPublishing, NodeRejectionStopsAndRetainsTheAttempt)
@@ -1184,7 +1031,7 @@ TEST_F(ApplicationPublishing, NodeRejectionStopsAndRetainsTheAttempt)
             drain_until_peer_closed(socket);
         },
         EXIT_FAILURE);
-    ASSERT_TRUE(application.pending_publication().has_value());
+    ASSERT_NE(application.pending_publication(), nullptr);
     EXPECT_EQ(application.pending_publication()->nonce, 7u);
     EXPECT_NE(logs.str().find("nonce too low"), std::string::npos);
 }

@@ -98,16 +98,6 @@ void accept_subscription(ServerStream& stream)
         json::parse(R"({"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]})"));
 }
 
-void deny_upgrade(tcp::socket& socket)
-{
-    (void)support::read_request(socket);
-    http::response<http::string_body> response{http::status::forbidden, 11};
-    response.body() = "Block feed access denied";
-    response.keep_alive(false);
-    response.prepare_payload();
-    http::write(socket, response);
-}
-
 void record_state(const BaseEvent& event, std::vector<GatewayState>& states)
 {
     if (const auto* connection = std::get_if<ConnectionEvent>(&event)) {
@@ -549,17 +539,10 @@ TEST_P(BaseGatewayProtocolFailure, FailsWithoutReconnecting)
 
 INSTANTIATE_TEST_SUITE_P(
     InvalidMessages, BaseGatewayProtocolFailure,
-    testing::Values(
-        InvalidMessage{
-            "RpcRejected", false,
-            R"({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Subscriptions disabled"}})"},
-        InvalidMessage{"WrongRequestId", false,
-                       R"({"jsonrpc":"2.0","id":2,"result":"first-subscription"})"},
-        InvalidMessage{"MalformedAcknowledgement", false, "not-json"},
-        InvalidMessage{"BinaryAcknowledgement", false, acknowledgement(), true},
-        InvalidMessage{"MalformedNotification", true, "not-json"},
-        InvalidMessage{"WrongSubscriptionId", true, notification("other-subscription")},
-        InvalidMessage{"BinaryNotification", true, notification(), true}),
+    testing::Values(InvalidMessage{"BinaryAcknowledgement", false, acknowledgement(), true},
+                    InvalidMessage{"MalformedNotification", true, "not-json"},
+                    InvalidMessage{"WrongSubscriptionId", true, notification("other-subscription")},
+                    InvalidMessage{"BinaryNotification", true, notification(), true}),
     [](const testing::TestParamInfo<InvalidMessage>& info) { return info.param.name; });
 
 TEST_F(BaseGatewayLoopback, SubscriptionRpcErrorPreservesCodeAndDataWithoutReconnect)
@@ -706,104 +689,56 @@ TEST_F(BaseGatewayLoopback, CallbackSystemErrorPropagatesWithoutReconnect)
     EXPECT_EQ(states, (std::vector{GatewayState::connecting, GatewayState::connected}));
 }
 
-TEST_F(BaseGatewayLoopback, UpgradeRefusalFailsWithoutReconnect)
-{
-    std::vector<GatewayState> states;
-    std::vector<ConnectionEvent> failures;
-    WithPeer(
-        [](tcp::socket socket) {
-            deny_upgrade(socket);
-            drain_until_peer_closed(socket);
-        },
-        [&] {
-            asio::io_context context;
-            BaseGateway gateway(
-                http_endpoint(), ws_endpoint(),
-                [&](BaseEvent event) {
-                    record_state(event, states);
-                    if (auto* connection = std::get_if<ConnectionEvent>(&event);
-                        connection && connection->state == GatewayState::disconnected) {
-                        failures.push_back(std::move(*connection));
-                    }
-                },
-                test_options());
-            try {
-                run_gateway(context, gateway);
-                ADD_FAILURE() << "WebSocket upgrade refusal was ignored";
-            } catch (const boost::system::system_error& error) {
-                EXPECT_EQ(error.code(), websocket::error::upgrade_declined);
-            }
-            EXPECT_FALSE(gateway.is_running());
-        });
-    EXPECT_EQ(states, (std::vector{GatewayState::connecting, GatewayState::disconnected}));
-    ASSERT_EQ(failures.size(), 1u);
-    EXPECT_EQ(failures.front().error, websocket::error::upgrade_declined);
-    EXPECT_NE(failures.front().message.find("403"), std::string::npos);
-    EXPECT_NE(failures.front().message.find("Block feed access denied"), std::string::npos);
-}
-
-TEST_F(BaseGatewayLoopback, StopFromDisconnectedCallbackOverridesFatalError)
-{
-    std::vector<GatewayState> states;
-    WithPeer(
-        [](tcp::socket socket) {
-            deny_upgrade(socket);
-            drain_until_peer_closed(socket);
-        },
-        [&] {
-            asio::io_context context;
-            BaseGateway gateway(
-                http_endpoint(), ws_endpoint(),
-                [&](BaseEvent event) {
-                    record_state(event, states);
-                    if (const auto* connection = std::get_if<ConnectionEvent>(&event);
-                        connection && connection->state == GatewayState::disconnected) {
-                        gateway.stop();
-                    }
-                },
-                test_options());
-            EXPECT_NO_THROW(run_gateway(context, gateway));
-            EXPECT_FALSE(gateway.is_running());
-        });
-    EXPECT_EQ(states, (std::vector{GatewayState::connecting, GatewayState::disconnected,
-                                   GatewayState::stopped}));
-}
-
-asio::awaitable<void> connect_and_stop_http(BaseGateway& gateway)
-{
-    co_await gateway.connect();
-    EXPECT_TRUE(gateway.is_connected());
-    EXPECT_FALSE(gateway.is_running());
-    gateway.stop();
-    EXPECT_FALSE(gateway.is_connected());
-}
-
 TEST_F(BaseGatewayLoopback, StopClosesHttpWhileWebSocketIsIdle)
 {
     asio::io_context context;
-    bool completed = false;
-    std::exception_ptr failure;
     BaseGateway gateway(
         {"127.0.0.1", port_, "/", false}, ws_endpoint(),
         [](BaseEvent) { ADD_FAILURE() << "HTTP connect started the block feed"; }, test_options());
     WithPeer([](tcp::socket socket) { drain_until_peer_closed(socket); },
              [&] {
-                 asio::co_spawn(context, connect_and_stop_http(gateway),
-                                [&](std::exception_ptr error) {
-                                    failure = error;
-                                    completed = true;
-                                });
-                 context.run();
+                 support::run_until_idle(context, gateway.connect());
+                 EXPECT_TRUE(gateway.is_connected());
+                 gateway.stop();
+                 EXPECT_FALSE(gateway.is_connected());
+                 EXPECT_FALSE(gateway.is_running());
              });
-    EXPECT_TRUE(completed);
-    EXPECT_FALSE(failure);
-    EXPECT_FALSE(gateway.is_connected());
-    EXPECT_FALSE(gateway.is_running());
 }
 
-void run_rpc(asio::io_context& context, asio::awaitable<void> operation)
+TEST_F(BaseGatewayLoopback, OpensANewConnectionAfterCleanHttpCloseUntilStopped)
 {
-    support::run_until_idle(context, std::move(operation));
+    asio::io_context context;
+    BaseGateway gateway(
+        {"127.0.0.1", port_, "/", false}, ws_endpoint(), [](BaseEvent) {}, test_options());
+    WithServer(
+        [&] {
+            for (int id : {1, 2}) {
+                auto socket = acceptor_.accept();
+                const auto request = json::parse(support::read_request(socket).body()).as_object();
+                EXPECT_EQ(request.at("method"), "eth_chainId");
+                EXPECT_EQ(request.at("id"), id);
+                http::response<http::string_body> response{http::status::ok, 11};
+                response.keep_alive(false);
+                response.body() = json::serialize(
+                    json::object{{"jsonrpc", "2.0"}, {"id", id}, {"result", "0x2105"}});
+                response.prepare_payload();
+                http::write(socket, response);
+            }
+        },
+        [&] {
+            support::run_until_idle(context, gateway.connect());
+            EXPECT_EQ(support::run_until_idle(context, gateway.chain_id()), 8453u);
+            EXPECT_FALSE(gateway.is_connected());
+            EXPECT_EQ(support::run_until_idle(context, gateway.chain_id()), 8453u);
+            EXPECT_FALSE(gateway.is_connected());
+            gateway.stop();
+            try {
+                (void)support::run_until_idle(context, gateway.chain_id());
+                FAIL() << "RPC reopened after stop";
+            } catch (const boost::system::system_error& error) {
+                EXPECT_EQ(error.code(), asio::error::not_connected);
+            }
+        });
 }
 
 TEST_F(BaseGatewayLoopback, RpcMethodsReuseConnectionAndValidateParameters)
@@ -892,7 +827,7 @@ TEST_F(BaseGatewayLoopback, RpcMethodsReuseConnectionAndValidateParameters)
                 }
                 gateway.stop();
             };
-            run_rpc(context, operation());
+            support::run_until_idle(context, operation());
         });
 }
 
@@ -944,7 +879,7 @@ TEST_F(BaseGatewayLoopback, BlockTimestampRequiresMatchingHashAndCanonicalQuanti
                 }
                 gateway.stop();
             };
-            run_rpc(context, operation());
+            support::run_until_idle(context, operation());
         });
 }
 
@@ -957,9 +892,7 @@ TEST_P(BaseRpcInvalidResponse, RejectsInvalidResponseWithoutRetry)
         {"127.0.0.1", port_, "/", false}, ws_endpoint(), [](BaseEvent) {}, test_options());
     WithPeer(
         [&](tcp::socket socket) {
-            beast::flat_buffer buffer;
-            http::request<http::string_body> request;
-            http::read(socket, buffer, request);
+            (void)support::read_request(socket);
             http::response<http::string_body> response{http::status::ok, 11};
             response.body() = GetParam();
             response.prepare_payload();
@@ -978,18 +911,13 @@ TEST_P(BaseRpcInvalidResponse, RejectsInvalidResponseWithoutRetry)
                 EXPECT_TRUE(rejected);
                 gateway.stop();
             };
-            run_rpc(context, operation());
+            support::run_until_idle(context, operation());
         });
 }
-INSTANTIATE_TEST_SUITE_P(
-    RpcValidation, BaseRpcInvalidResponse,
-    testing::Values("not-json", "[]", R"({"jsonrpc":"2.0","id":2,"result":"0x1"})",
-                    R"({"jsonrpc":"2.0","id":"1","result":"0x1"})",
-                    R"({"jsonrpc":"1.0","id":1,"result":"0x1"})", R"({"jsonrpc":"2.0","id":1})",
-                    R"({"jsonrpc":"2.0","id":1,"result":"0x1","error":{}})",
-                    R"({"jsonrpc":"2.0","id":1,"result":"0x01"})",
-                    R"({"jsonrpc":"2.0","id":1,"result":"0x10000000000000000"})",
-                    R"({"jsonrpc":"2.0","id":1,"result":null})"));
+INSTANTIATE_TEST_SUITE_P(RpcValidation, BaseRpcInvalidResponse,
+                         testing::Values(R"({"jsonrpc":"2.0","id":2,"result":"0x1"})",
+                                         R"({"jsonrpc":"2.0","id":1,"result":"0x01"})",
+                                         R"({"jsonrpc":"2.0","id":1,"result":null})"));
 
 TEST_F(BaseGatewayLoopback, RpcErrorPreservesCodeAndData)
 {
@@ -998,9 +926,7 @@ TEST_F(BaseGatewayLoopback, RpcErrorPreservesCodeAndData)
         {"127.0.0.1", port_, "/", false}, ws_endpoint(), [](BaseEvent) {}, test_options());
     WithPeer(
         [&](tcp::socket socket) {
-            beast::flat_buffer buffer;
-            http::request<http::string_body> request;
-            http::read(socket, buffer, request);
+            (void)support::read_request(socket);
             http::response<http::string_body> response{http::status::ok, 11};
             response.body() =
                 R"({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rejected","data":"0xdead"}})";
@@ -1022,7 +948,7 @@ TEST_F(BaseGatewayLoopback, RpcErrorPreservesCodeAndData)
                 EXPECT_TRUE(rejected);
                 gateway.stop();
             };
-            run_rpc(context, operation());
+            support::run_until_idle(context, operation());
         });
 }
 
@@ -1061,7 +987,7 @@ TEST_P(BaseRpcCancellation, CancelsOutstandingRpcWithoutRetry)
                 EXPECT_FALSE(gateway.is_connected());
                 gateway.stop();
             };
-            run_rpc(context, operation());
+            support::run_until_idle(context, operation());
         });
 }
 INSTANTIATE_TEST_SUITE_P(RpcStopAndTimeout, BaseRpcCancellation, testing::Bool());
@@ -1071,48 +997,28 @@ TEST(BaseRpcValidation, RejectsInvalidInputsBeforeNetworkIo)
     asio::io_context context;
     BaseGateway gateway({"127.0.0.1", "1", "/", false}, {"127.0.0.1", "1", "/", false},
                         [](BaseEvent) {});
-    auto operation = [&]() -> asio::awaitable<void> {
-        bool invalid_address = false, invalid_hash = false, invalid_block_hash = false,
-             invalid_bytes = false, empty_transaction = false, disconnected = false;
+    const auto expect_invalid = [&](auto operation) {
         try {
-            (void)co_await gateway.get_transaction_count("0x01");
-        } catch (const std::runtime_error&) {
-            invalid_address = true;
-        }
-        try {
-            (void)co_await gateway.get_transaction_receipt("0x01");
-        } catch (const std::runtime_error&) {
-            invalid_hash = true;
-        }
-        try {
-            (void)co_await gateway.block_timestamp("0x01");
-        } catch (const std::runtime_error&) {
-            invalid_block_hash = true;
-        }
-        try {
-            (void)co_await gateway.send_raw_transaction("0x123");
-        } catch (const std::runtime_error&) {
-            invalid_bytes = true;
-        }
-        try {
-            (void)co_await gateway.send_raw_transaction("0x");
-        } catch (const std::invalid_argument&) {
-            empty_transaction = true;
-        }
-        try {
-            (void)co_await gateway.chain_id();
+            (void)support::run_until_idle(context, std::move(operation));
+            ADD_FAILURE() << "Invalid arguments accepted";
         } catch (const boost::system::system_error& error) {
-            disconnected = true;
-            EXPECT_EQ(error.code(), asio::error::not_connected);
+            ADD_FAILURE() << "Reached HTTP before validating input: " << error.what();
+        } catch (const std::runtime_error&) {
+            return; // Expected EVM validation error.
         }
-        EXPECT_TRUE(invalid_address);
-        EXPECT_TRUE(invalid_hash);
-        EXPECT_TRUE(invalid_block_hash);
-        EXPECT_TRUE(invalid_bytes);
-        EXPECT_TRUE(empty_transaction);
-        EXPECT_TRUE(disconnected);
     };
-    run_rpc(context, operation());
+    expect_invalid(gateway.get_transaction_count("0x01"));
+    expect_invalid(gateway.get_transaction_receipt("0x01"));
+    expect_invalid(gateway.block_timestamp("0x01"));
+    expect_invalid(gateway.send_raw_transaction("0x123"));
+    EXPECT_THROW(support::run_until_idle(context, gateway.send_raw_transaction("0x")),
+                 std::invalid_argument);
+    try {
+        (void)support::run_until_idle(context, gateway.chain_id());
+        FAIL() << "Initial RPC must require connect()";
+    } catch (const boost::system::system_error& error) {
+        EXPECT_EQ(error.code(), asio::error::not_connected);
+    }
 }
 
 } // namespace

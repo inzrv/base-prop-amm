@@ -11,7 +11,8 @@ namespace market_maker::gateways::detail {
 bool is_fatal_ws_error(const boost::system::error_code& error) noexcept
 {
     return error == boost::asio::error::operation_aborted ||
-           error == boost::beast::websocket::error::upgrade_declined ||
+           error == boost::beast::websocket::condition::handshake_failed ||
+           error == boost::beast::websocket::condition::protocol_violation ||
            error == boost::beast::websocket::error::message_too_big ||
            error.category() == boost::asio::error::get_ssl_category();
 }

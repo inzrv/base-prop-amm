@@ -23,6 +23,9 @@ class MarketMaker:
     def wait(self, description, predicate):
         return wait_until(self.process, self.timeout, description, predicate)
 
+    def wait_for_log(self, message):
+        self.wait(message, lambda: message in self.logs())
+
 
 @contextmanager
 def start(env, binance_port, *, address=None, publication=None):
@@ -51,7 +54,7 @@ def start(env, binance_port, *, address=None, publication=None):
     with child(command, cwd=env.workdir, env=environment, log=log_path, timeout=env.args.timeout,
                record=record) as process:
         mm = MarketMaker(process, log_path, env.args.timeout)
-        mm.wait("Base subscription", lambda: "[base] connected" in mm.logs())
+        mm.wait_for_log("[base] connected")
         yield mm
 
     with log_path.open("rb") as stream:

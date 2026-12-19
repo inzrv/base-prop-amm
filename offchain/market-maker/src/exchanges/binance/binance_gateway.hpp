@@ -2,12 +2,9 @@
 
 #include "options.hpp"
 #include "market_data/events.hpp"
-#include "network/ws_client.hpp"
-
-#include <boost/asio/steady_timer.hpp>
+#include "gateways/detail/ws_feed.hpp"
 
 #include <functional>
-#include <optional>
 
 namespace market_maker::exchanges::binance {
 
@@ -38,16 +35,8 @@ public:
     bool is_running() const noexcept;
 
 private:
-    enum class State { idle, running, stopping };
-
-    void emit_state(gateways::GatewayState state);
-    void reset();
-
-    BinanceGatewayOptions options_;
     EventHandler on_event_;
-    network::WsClient ws_;
-    std::optional<boost::asio::steady_timer> retry_timer_;
-    State state_ = State::idle;
+    gateways::detail::WsFeed feed_;
 };
 
 } // namespace market_maker::exchanges::binance

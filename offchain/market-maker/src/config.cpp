@@ -3,8 +3,8 @@
 #include "evm/encoding.hpp"
 #include "evm/uint256.hpp"
 #include "gateways/reconnect.hpp"
-#include "network/endpoint.hpp"
 #include "logging/logging.hpp"
+#include "network/endpoint.hpp"
 
 #include <boost/json.hpp>
 
@@ -14,9 +14,11 @@
 #include <fstream>
 #include <initializer_list>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace market_maker::config {
 namespace {
@@ -59,230 +61,243 @@ std::string read_file(const std::filesystem::path& path)
     return contents;
 }
 
-const json::object& object(const json::value& value, const std::filesystem::path& path,
-                           std::string_view field,
-                           std::initializer_list<std::string_view> allowed_fields)
-{
-    if (!value.is_object()) {
-        fail(path, field, "must be an object");
-    }
-    const auto& result = value.as_object();
-    for (const auto& entry : result) {
-        const std::string_view key(entry.key().data(), entry.key().size());
-        if (std::find(allowed_fields.begin(), allowed_fields.end(), key) == allowed_fields.end()) {
-            fail(path, field_path(field, key), "unknown field");
+// A view into one configuration object. Keep the file and section names with the
+// object so every typed read can report the full path of a missing or invalid field.
+class Section {
+    using Fields = std::initializer_list<std::string_view>;
+
+public:
+    Section(const std::filesystem::path& path, const json::value& value, std::string name,
+            Fields allowed)
+        : path_(path), fields_(value.if_object()), name_(std::move(name))
+    {
+        if (!fields_) {
+            fail(path_, name_, "must be an object");
+        }
+        for (const auto& entry : *fields_) {
+            const std::string_view key(entry.key().data(), entry.key().size());
+            if (std::find(allowed.begin(), allowed.end(), key) == allowed.end()) {
+                invalid(key, "unknown field");
+            }
         }
     }
-    return result;
-}
 
-const json::value& required(const json::object& object, const char* field,
-                            const std::filesystem::path& path, std::string_view parent)
-{
-    const auto* value = object.if_contains(field);
-    if (!value) {
-        fail(path, field_path(parent, field), "required field is missing");
+    Section child(const char* key, Fields allowed) const
+    {
+        return {path_, required(key), field_path(name_, key), allowed};
     }
-    return *value;
-}
 
-std::string text_field(const json::object& object, const char* field,
-                       const std::filesystem::path& path, std::string_view parent)
-{
-    const auto& value = required(object, field, path, parent);
-    if (!value.is_string()) {
-        fail(path, field_path(parent, field), "must be a string");
+    [[noreturn]] void invalid(std::string_view key, std::string_view message) const
+    {
+        fail(path_, field_path(name_, key), message);
     }
-    const auto& text = value.as_string();
-    return {text.data(), text.size()};
-}
 
-bool boolean_field(const json::object& object, const char* field, const std::filesystem::path& path,
-                   std::string_view parent)
-{
-    const auto& value = required(object, field, path, parent);
-    if (!value.is_bool()) {
-        fail(path, field_path(parent, field), "must be a boolean");
+    bool contains(const char* key) const
+    {
+        return fields_->contains(key);
     }
-    return value.as_bool();
-}
 
-std::uint64_t integer_field(const json::object& object, const char* field,
-                            const std::filesystem::path& path, std::string_view parent,
-                            std::uint64_t minimum, std::uint64_t maximum)
-{
-    const auto& value = required(object, field, path, parent);
-    std::uint64_t number = 0;
-    if (value.is_uint64()) {
-        number = value.as_uint64();
-    } else if (value.is_int64() && value.as_int64() >= 0) {
-        number = static_cast<std::uint64_t>(value.as_int64());
-    } else {
-        fail(path, field_path(parent, field), "must be a nonnegative integer");
+    const json::value& required(const char* key) const
+    {
+        const auto* value = fields_->if_contains(key);
+        if (!value) {
+            invalid(key, "required field is missing");
+        }
+        return *value;
     }
-    if (number < minimum || number > maximum) {
-        fail(path, field_path(parent, field),
-             "must be an integer between " + std::to_string(minimum) + " and " +
-                 std::to_string(maximum));
+
+    std::string text(const char* key) const
+    {
+        const auto* value = required(key).if_string();
+        if (!value) {
+            invalid(key, "must be a string");
+        }
+        return {value->data(), value->size()};
     }
-    return number;
-}
 
-std::uint64_t positive_integer(const json::object& object, const char* field,
-                               const std::filesystem::path& path, std::string_view parent,
-                               std::uint64_t maximum)
-{
-    return integer_field(object, field, path, parent, 1, maximum);
-}
+    bool boolean(const char* key) const
+    {
+        const auto& value = required(key);
+        if (!value.is_bool()) {
+            invalid(key, "must be a boolean");
+        }
+        return value.as_bool();
+    }
 
-std::chrono::milliseconds duration_field(const json::object& object, const char* field,
-                                         const std::filesystem::path& path, std::string_view parent)
-{
-    const auto value = positive_integer(object, field, path, parent, max_duration_ms);
-    return std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(value));
-}
+    std::uint64_t integer(const char* key, std::uint64_t minimum = 1,
+                          std::uint64_t maximum = std::numeric_limits<std::uint64_t>::max()) const
+    {
+        const auto& value = required(key);
+        std::uint64_t number = 0;
+        if (value.is_uint64()) {
+            number = value.as_uint64();
+        } else if (value.is_int64() && value.as_int64() >= 0) {
+            number = static_cast<std::uint64_t>(value.as_int64());
+        } else {
+            invalid(key, "must be a nonnegative integer");
+        }
+        if (number < minimum || number > maximum) {
+            invalid(key, "must be an integer between " + std::to_string(minimum) + " and " +
+                             std::to_string(maximum));
+        }
+        return number;
+    }
 
-logging::Options logging_options(const json::value& value, const std::filesystem::path& path)
+    std::size_t byte_limit(const char* key) const
+    {
+        return static_cast<std::size_t>(integer(key, 1, std::numeric_limits<std::size_t>::max()));
+    }
+
+    std::chrono::milliseconds duration(const char* key) const
+    {
+        return std::chrono::milliseconds(integer(key, 1, max_duration_ms));
+    }
+
+private:
+    const std::filesystem::path& path_;
+    const json::object* fields_;
+    std::string name_;
+};
+
+logging::Options logging_options(const Section& root)
 {
-    constexpr std::string_view parent = "logging";
-    const auto& settings = object(value, path, parent,
-                                  {"level", "console", "file", "max_file_size_bytes", "max_files"});
+    const auto settings =
+        root.child("logging", {"level", "console", "file", "max_file_size_bytes", "max_files"});
     logging::Options options;
-    const auto level = text_field(settings, "level", path, parent);
     try {
-        options.level = logging::parse_level(level);
+        options.level = logging::parse_level(settings.text("level"));
     } catch (const std::invalid_argument& error) {
-        fail(path, "logging.level", error.what());
+        settings.invalid("level", error.what());
     }
-    options.console = boolean_field(settings, "console", path, parent);
-    if (!required(settings, "file", path, parent).is_null()) {
-        const auto file = text_field(settings, "file", path, parent);
+    options.console = settings.boolean("console");
+    if (!settings.required("file").is_null()) {
+        const auto file = settings.text("file");
         if (file.empty() || file.find('\0') != std::string::npos) {
-            fail(path, "logging.file", "must be a nonempty path without null characters, or null");
+            settings.invalid("file", "must be a nonempty path without null characters, or null");
         }
         options.file = file;
     }
-    options.max_file_size_bytes = static_cast<std::size_t>(positive_integer(
-        settings, "max_file_size_bytes", path, parent, std::numeric_limits<std::size_t>::max()));
+    options.max_file_size_bytes = settings.byte_limit("max_file_size_bytes");
     options.max_files =
-        static_cast<std::size_t>(positive_integer(settings, "max_files", path, parent, 200000));
+        static_cast<std::size_t>(settings.integer("max_files", 1, logging::max_archives));
     if (!options.console && !options.file) {
-        fail(path, "logging.console", "must be true when logging.file is null");
+        settings.invalid("console", "must be true when logging.file is null");
     }
     return options;
 }
 
-void validate_endpoint(const network::Endpoint& endpoint, const std::filesystem::path& path,
-                       std::string_view parent, std::string_view protocol)
+network::Endpoint read_endpoint(const Section& settings, std::string_view protocol)
 {
-    // Validate host and target separately to attribute an error to its exact field.
+    network::Endpoint endpoint{
+        .host = settings.text("host"),
+        .port = std::to_string(settings.integer("port", 1, 65535)),
+        .target = settings.text("target"),
+        .tls = settings.boolean("tls"),
+    };
     try {
-        network::validate_endpoint({endpoint.host, endpoint.port, "/", endpoint.tls}, protocol);
+        network::validate_host(endpoint.host, protocol);
     } catch (const std::invalid_argument& error) {
-        fail(path, field_path(parent, "host"), error.what());
+        settings.invalid("host", error.what());
     }
     try {
-        network::validate_endpoint(endpoint, protocol);
+        network::validate_target(endpoint.target, protocol);
     } catch (const std::invalid_argument& error) {
-        fail(path, field_path(parent, "target"), error.what());
+        settings.invalid("target", error.what());
     }
+    return endpoint;
 }
 
-network::Endpoint read_endpoint(const json::object& settings, const std::filesystem::path& path,
-                                std::string_view parent)
+network::WsClientOptions read_ws_options(const Section& settings)
 {
     return {
-        .host = text_field(settings, "host", path, parent),
-        .port = std::to_string(positive_integer(settings, "port", path, parent, 65535)),
-        .target = text_field(settings, "target", path, parent),
-        .tls = boolean_field(settings, "tls", path, parent),
+        .connect_timeout = settings.duration("connect_timeout_ms"),
+        .idle_timeout = settings.duration("idle_timeout_ms"),
+        .max_message_size = settings.byte_limit("max_message_size_bytes"),
     };
 }
 
-network::WsClientOptions read_ws_options(const json::object& settings,
-                                         const std::filesystem::path& path, std::string_view parent)
+gateways::ReconnectOptions read_reconnect_options(const Section& gateway)
 {
-    return {
-        .connect_timeout = duration_field(settings, "connect_timeout_ms", path, parent),
-        .idle_timeout = duration_field(settings, "idle_timeout_ms", path, parent),
-        .max_message_size = static_cast<std::size_t>(
-            positive_integer(settings, "max_message_size_bytes", path, parent,
-                             std::numeric_limits<std::size_t>::max())),
-    };
-}
-
-gateways::ReconnectOptions read_reconnect_options(const json::object& settings,
-                                                  const std::filesystem::path& path,
-                                                  std::string_view parent)
-{
+    const auto settings = gateway.child("reconnect", {"initial_delay_ms", "max_delay_ms"});
     const gateways::ReconnectOptions options{
-        .initial_delay = duration_field(settings, "initial_delay_ms", path, parent),
-        .max_delay = duration_field(settings, "max_delay_ms", path, parent),
+        .initial_delay = settings.duration("initial_delay_ms"),
+        .max_delay = settings.duration("max_delay_ms"),
     };
     try {
         gateways::validate_reconnect_options(options);
     } catch (const std::invalid_argument&) {
-        // Both durations are already positive; only their ordering can be invalid.
-        fail(path, field_path(parent, "max_delay_ms"), "must be at least initial_delay_ms");
+        settings.invalid("max_delay_ms", "must be at least initial_delay_ms");
     }
     return options;
 }
 
-publication::Options publication_options(const json::value& value,
-                                         const std::filesystem::path& path)
+publication::PoolOptions pool_options(const Section& publication)
 {
-    constexpr std::string_view parent = "publication";
-    const auto& settings =
-        object(value, path, parent,
-               {"contract_address", "chain_id", "private_key_env", "symbol", "gas_limit",
-                "max_fee_per_gas", "max_priority_fee_per_gas", "max_quote_age_ms",
-                "max_replacements", "replacement_fee_cap_per_gas", "pool"});
-    const auto maximum = std::numeric_limits<std::uint64_t>::max();
+    const auto pool = publication.child("pool", {"spread_bps", "max_volume_weth", "ttl_seconds"});
+    const auto volume = pool.text("max_volume_weth");
+    evm::Uint256 volume_wei;
+    try {
+        volume_wei = evm::parse_units(volume, 18);
+    } catch (const std::exception& error) {
+        pool.invalid("max_volume_weth", error.what());
+    }
+    return {
+        .spread_bps = pool.integer("spread_bps", 1, 10'000),
+        .max_volume_wei = volume_wei,
+        .ttl = std::chrono::seconds(pool.integer("ttl_seconds", 1, 86'400)),
+    };
+}
+
+std::optional<publication::Options> publication_options(const Section& root)
+{
+    if (!root.contains("publication") || root.required("publication").is_null()) {
+        return std::nullopt;
+    }
+    const auto settings = root.child(
+        "publication", {"contract_address", "chain_id", "private_key_env", "symbol", "gas_limit",
+                        "max_fee_per_gas", "max_priority_fee_per_gas", "max_quote_age_ms",
+                        "max_replacements", "replacement_fee_cap_per_gas", "pool"});
     publication::Options options{
-        .contract_address = text_field(settings, "contract_address", path, parent),
-        .chain_id = positive_integer(settings, "chain_id", path, parent, maximum),
-        .private_key_env = text_field(settings, "private_key_env", path, parent),
-        .symbol = text_field(settings, "symbol", path, parent),
-        .gas_limit = positive_integer(settings, "gas_limit", path, parent, maximum),
-        .max_fee_per_gas = positive_integer(settings, "max_fee_per_gas", path, parent, maximum),
-        .max_priority_fee_per_gas =
-            positive_integer(settings, "max_priority_fee_per_gas", path, parent, maximum),
-        .max_quote_age = duration_field(settings, "max_quote_age_ms", path, parent),
+        .contract_address = settings.text("contract_address"),
+        .chain_id = settings.integer("chain_id"),
+        .private_key_env = settings.text("private_key_env"),
+        .symbol = settings.text("symbol"),
+        .gas_limit = settings.integer("gas_limit"),
+        .max_fee_per_gas = settings.integer("max_fee_per_gas"),
+        .max_priority_fee_per_gas = settings.integer("max_priority_fee_per_gas"),
+        .max_quote_age = settings.duration("max_quote_age_ms"),
     };
     if (settings.contains("max_replacements")) {
-        options.max_replacements =
-            integer_field(settings, "max_replacements", path, parent, 0, maximum);
+        options.max_replacements = settings.integer("max_replacements", 0);
     }
     if (settings.contains("replacement_fee_cap_per_gas")) {
         options.replacement_fee_cap_per_gas =
-            integer_field(settings, "replacement_fee_cap_per_gas", path, parent,
-                          options.max_fee_per_gas, maximum);
+            settings.integer("replacement_fee_cap_per_gas", options.max_fee_per_gas);
     }
-    if (const auto* pool = settings.if_contains("pool")) {
-        constexpr std::string_view pool_path = "publication.pool";
-        const auto& fields =
-            object(*pool, path, pool_path, {"spread_bps", "max_volume_weth", "ttl_seconds"});
-        const auto volume = text_field(fields, "max_volume_weth", path, pool_path);
-        evm::Uint256 volume_wei;
-        try {
-            volume_wei = evm::parse_units(volume, 18);
-        } catch (const std::exception& error) {
-            fail(path, "publication.pool.max_volume_weth", error.what());
-        }
-        options.pool = publication::PoolOptions{
-            .spread_bps = positive_integer(fields, "spread_bps", path, pool_path, 10'000),
-            .max_volume_wei = volume_wei,
-            .ttl = std::chrono::seconds(
-                positive_integer(fields, "ttl_seconds", path, pool_path, 86'400)),
-        };
+    if (settings.contains("pool")) {
+        options.pool = pool_options(settings);
     }
     try {
         publication::validate_options(options);
         options.contract_address = evm::normalize_address(std::move(options.contract_address));
     } catch (const std::exception& error) {
-        fail(path, parent, error.what());
+        root.invalid("publication", error.what());
     }
     return options;
+}
+
+std::optional<evm::Address> account_address(const Section& base)
+{
+    if (!base.contains("account_address") || base.required("account_address").is_null()) {
+        return std::nullopt;
+    }
+    auto address = base.text("account_address");
+    try {
+        evm::validate_address(address);
+    } catch (const std::runtime_error& error) {
+        base.invalid("account_address", error.what());
+    }
+    return address;
 }
 
 } // namespace
@@ -295,77 +310,43 @@ ApplicationOptions load(const std::filesystem::path& path)
     if (error) {
         fail(path, "$", "invalid JSON: " + error.message());
     }
-    const auto& root = object(value, path, "$", {"binance", "base", "logging", "publication"});
-    const auto& binance =
-        object(required(root, "binance", path, "$"), path, "binance", {"websocket", "reconnect"});
-    constexpr std::string_view ws_path = "binance.websocket";
-    constexpr std::string_view reconnect_path = "binance.reconnect";
-    const auto& websocket = object(required(binance, "websocket", path, "binance"), path, ws_path,
-                                   {"host", "port", "target", "tls", "connect_timeout_ms",
+    const Section root(path, value, "$", {"binance", "base", "logging", "publication"});
+    const auto binance = root.child("binance", {"websocket", "reconnect"});
+    const auto websocket =
+        binance.child("websocket", {"host", "port", "target", "tls", "connect_timeout_ms",
                                     "idle_timeout_ms", "max_message_size_bytes"});
-    const auto& reconnect = object(required(binance, "reconnect", path, "binance"), path,
-                                   reconnect_path, {"initial_delay_ms", "max_delay_ms"});
-    const auto& base = object(required(root, "base", path, "$"), path, "base",
-                              {"http", "websocket", "reconnect", "account_address"});
-    constexpr std::string_view http_path = "base.http";
-    const auto& http = object(required(base, "http", path, "base"), path, http_path,
-                              {"host", "port", "target", "tls", "connect_timeout_ms",
-                               "request_timeout_ms", "max_response_body_size_bytes"});
-    constexpr std::string_view base_ws_path = "base.websocket";
-    const auto& base_websocket =
-        object(required(base, "websocket", path, "base"), path, base_ws_path,
-               {"host", "port", "target", "tls", "connect_timeout_ms", "idle_timeout_ms",
-                "max_message_size_bytes", "subscribe_timeout_ms"});
-    constexpr std::string_view base_reconnect_path = "base.reconnect";
-    const auto& base_reconnect = object(required(base, "reconnect", path, "base"), path,
-                                        base_reconnect_path, {"initial_delay_ms", "max_delay_ms"});
+    const auto base = root.child("base", {"http", "websocket", "reconnect", "account_address"});
+    const auto http = base.child("http", {"host", "port", "target", "tls", "connect_timeout_ms",
+                                          "request_timeout_ms", "max_response_body_size_bytes"});
+    const auto base_websocket = base.child(
+        "websocket", {"host", "port", "target", "tls", "connect_timeout_ms", "idle_timeout_ms",
+                      "max_message_size_bytes", "subscribe_timeout_ms"});
 
-    ApplicationOptions options{
-        .binance_endpoint = read_endpoint(websocket, path, ws_path),
+    return {
+        .binance_endpoint = read_endpoint(websocket, "WebSocket"),
         .binance_options =
             {
-                .ws_options = read_ws_options(websocket, path, ws_path),
-                .reconnect = read_reconnect_options(reconnect, path, reconnect_path),
+                .ws_options = read_ws_options(websocket),
+                .reconnect = read_reconnect_options(binance),
             },
-        .base_endpoint = read_endpoint(http, path, http_path),
-        .base_ws_endpoint = read_endpoint(base_websocket, path, base_ws_path),
+        .base_endpoint = read_endpoint(http, "HTTP"),
+        .base_ws_endpoint = read_endpoint(base_websocket, "WebSocket"),
         .base_options =
             {
                 .http_options =
                     {
-                        .connect_timeout =
-                            duration_field(http, "connect_timeout_ms", path, http_path),
-                        .request_timeout =
-                            duration_field(http, "request_timeout_ms", path, http_path),
-                        .max_response_body_size = static_cast<std::size_t>(
-                            positive_integer(http, "max_response_body_size_bytes", path, http_path,
-                                             std::numeric_limits<std::size_t>::max())),
+                        .connect_timeout = http.duration("connect_timeout_ms"),
+                        .request_timeout = http.duration("request_timeout_ms"),
+                        .max_response_body_size = http.byte_limit("max_response_body_size_bytes"),
                     },
-                .ws_options = read_ws_options(base_websocket, path, base_ws_path),
-                .reconnect = read_reconnect_options(base_reconnect, path, base_reconnect_path),
-                .subscribe_timeout =
-                    duration_field(base_websocket, "subscribe_timeout_ms", path, base_ws_path),
+                .ws_options = read_ws_options(base_websocket),
+                .reconnect = read_reconnect_options(base),
+                .subscribe_timeout = base_websocket.duration("subscribe_timeout_ms"),
             },
-        .logging = logging_options(required(root, "logging", path, "$"), path),
+        .logging = logging_options(root),
+        .base_account_address = account_address(base),
+        .publication = publication_options(root),
     };
-    if (const auto* account = base.if_contains("account_address");
-        account != nullptr && !account->is_null()) {
-        const auto address = text_field(base, "account_address", path, "base");
-        try {
-            evm::validate_address(address);
-        } catch (const std::runtime_error& error) {
-            fail(path, "base.account_address", error.what());
-        }
-        options.base_account_address = address;
-    }
-    if (const auto* publication = root.if_contains("publication");
-        publication != nullptr && !publication->is_null()) {
-        options.publication = publication_options(*publication, path);
-    }
-    validate_endpoint(options.binance_endpoint, path, ws_path, "WebSocket");
-    validate_endpoint(options.base_endpoint, path, http_path, "HTTP");
-    validate_endpoint(options.base_ws_endpoint, path, base_ws_path, "WebSocket");
-    return options;
 }
 
 } // namespace market_maker::config

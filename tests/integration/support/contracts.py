@@ -18,7 +18,8 @@ def artifact(name):
 
 
 def built():
-    return all(artifact(name).is_file() for name in ("PriceFeed", "FixedPricePool", "MockToken"))
+    names = ("PriceFeed", "FixedPricePool", "LocalPool", "MockToken")
+    return all(artifact(name).is_file() for name in names)
 
 
 def build():
@@ -33,7 +34,7 @@ def words(args):
 
 def transact(rpc, tx, *, revert=False):
     tx_hash = rpc.call("eth_sendTransaction", [tx])
-    rpc.call("anvil_mine", ["0x1"])
+    rpc.mine()
     receipt = rpc.call("eth_getTransactionReceipt", [tx_hash])
     if not receipt or receipt["status"] != ("0x0" if revert else "0x1"):
         raise RuntimeError(f"Unexpected transaction result for {tx_hash}: {receipt}")
@@ -54,6 +55,14 @@ class Contract:
               "gas": "0x100000"}
         return transact(self.rpc, tx, revert=revert)
 
+    def expect_event(self, receipt, signature, args, *, indexed=()):
+        topic = self.rpc.call("web3_sha3", ["0x" + signature.encode().hex()])
+        topics = [topic] + ["0x" + words([value]) for value in indexed]
+        events = [log for log in receipt["logs"] if log["address"].lower() == self.address]
+        if (len(events) != 1 or events[0]["topics"] != topics
+                or events[0]["data"] != "0x" + words(args)):
+            raise RuntimeError(f"Unexpected {signature} event: {events}")
+
     def read(self, signature, *args):
         tx = {"to": self.address, "data": self.data(signature, args)}
         result = self.rpc.call("eth_call", [tx, "latest"])[2:]
@@ -72,12 +81,3 @@ def deploy(rpc, name, *args):
     if rpc.call("eth_getCode", [address, "latest"]) == "0x":
         raise RuntimeError(f"Missing {name} bytecode after deployment")
     return Contract(rpc, address, compiled["methodIdentifiers"])
-
-
-def deploy_price_feed(rpc):
-    feed = deploy(rpc, "PriceFeed")
-    if feed.read("publisher()") != (int(ADDRESS, 16),):
-        raise RuntimeError("PriceFeed publisher must be the first Anvil account")
-    if feed.read("DECIMALS()") != (8,) or feed.read("price()") != (0,):
-        raise RuntimeError("Expected a fresh PriceFeed with eight decimals and a zero price")
-    return feed.address

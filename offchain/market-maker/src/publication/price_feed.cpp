@@ -1,4 +1,5 @@
 #include "price_feed.hpp"
+#include "decimal.hpp"
 #include "evm/encoding.hpp"
 #include "evm/transaction.hpp"
 
@@ -15,37 +16,13 @@ namespace {
 
 using boost::multiprecision::cpp_int;
 
-struct Decimal {
-    cpp_int value;
-    std::size_t scale = 0;
-};
-
-Decimal decimal(std::string_view text, std::string_view field)
+DecimalView price_decimal(std::string_view text)
 {
-    // A bounded input also bounds the cost of arbitrary precision arithmetic.
-    if (text.empty() || text.size() > 160) {
-        throw std::invalid_argument(std::string(field) +
-                                    " must contain between 1 and 160 characters");
+    const auto price = parse_decimal(text);
+    if (!price || text.size() > 160) {
+        throw std::invalid_argument("Expected a decimal price of at most 160 characters");
     }
-    Decimal result;
-    bool fraction = false;
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        const char digit = text[i];
-        if (digit == '.' && !fraction && i > 0 && i + 1 < text.size()) {
-            fraction = true;
-            continue;
-        }
-        if (digit < '0' || digit > '9') {
-            throw std::invalid_argument(std::string(field) + " must be an unsigned decimal");
-        }
-        result.value *= 10;
-        result.value += digit - '0';
-        result.scale += fraction ? 1 : 0;
-    }
-    if (result.value == 0) {
-        throw std::invalid_argument(std::string(field) + " must be positive");
-    }
-    return result;
+    return *price;
 }
 
 cpp_int power10(std::size_t exponent)
@@ -64,15 +41,15 @@ struct Fraction {
 
 Fraction scaled_midpoint(const market_data::QuoteUpdate& quote)
 {
-    auto bid = decimal(quote.bid_price, "Bid price");
-    auto ask = decimal(quote.ask_price, "Ask price");
+    const auto bid = price_decimal(quote.bid_price);
+    const auto ask = price_decimal(quote.ask_price);
     const auto scale = std::max(bid.scale, ask.scale);
-    bid.value *= power10(scale - bid.scale);
-    ask.value *= power10(scale - ask.scale);
-    if (bid.value > ask.value) {
-        throw std::invalid_argument("Bid price exceeds ask price");
+    const cpp_int bid_value = bid.unscaled<cpp_int>() * power10(scale - bid.scale);
+    const cpp_int ask_value = ask.unscaled<cpp_int>() * power10(scale - ask.scale);
+    if (bid_value == 0 || bid_value > ask_value) {
+        throw std::invalid_argument("Expected positive, uncrossed bid and ask prices");
     }
-    return {(bid.value + ask.value) * power10(8), 2 * power10(scale)};
+    return {(bid_value + ask_value) * 100'000'000, 2 * power10(scale)};
 }
 
 void validate_pool(const PoolOptions& pool)
@@ -171,7 +148,7 @@ PoolUpdate prepare_pool_update(const market_data::QuoteUpdate& quote, const Pool
     validate_pool(options);
     const auto mid = scaled_midpoint(quote);
     // Divide the full spread by two without truncating odd basis points.
-    constexpr std::uint64_t divisor = 2 * 10'000;
+    constexpr std::uint64_t divisor = 2ULL * 10'000;
     const cpp_int denominator = mid.denominator * divisor;
     const cpp_int bid = mid.numerator * (divisor - options.spread_bps) / denominator;
     const cpp_int ask =

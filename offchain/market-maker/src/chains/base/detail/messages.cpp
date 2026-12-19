@@ -61,13 +61,16 @@ json::value parse_message(std::string_view payload)
     return value;
 }
 
+} // namespace
+
 std::uint64_t quantity_field(const json::object& object, const char* field)
 {
     const auto text = text_field(object, field);
     try {
         return evm::parse_quantity_u64(text);
     } catch (const std::runtime_error& error) {
-        throw std::runtime_error("Base header field '" + std::string(field) + "': " + error.what());
+        throw std::runtime_error("Base message field '" + std::string(field) +
+                                 "': " + error.what());
     }
 }
 
@@ -77,11 +80,10 @@ evm::Hash hash_field(const json::object& object, const char* field)
     try {
         return evm::normalize_hash(std::move(text));
     } catch (const std::runtime_error& error) {
-        throw std::runtime_error("Base header field '" + std::string(field) + "': " + error.what());
+        throw std::runtime_error("Base message field '" + std::string(field) +
+                                 "': " + error.what());
     }
 }
-
-} // namespace
 
 std::string subscription_request()
 {
@@ -132,7 +134,8 @@ evm::BlockHeader parse_block_notification(std::string_view payload,
     const auto received_at = std::chrono::steady_clock::now();
     const auto value = parse_message(payload);
     const auto& object = value.as_object();
-    if (object.contains("id") || text_field(object, "method") != "eth_subscription") {
+    if (object.contains("id") || object.contains("result") || object.contains("error") ||
+        text_field(object, "method") != "eth_subscription") {
         throw std::runtime_error("Base block message must be an eth_subscription notification");
     }
     const auto& params = object_field(object, "params");

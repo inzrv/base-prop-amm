@@ -41,4 +41,14 @@ void configure_tls_peer(boost::beast::ssl_stream<boost::beast::tcp_stream>& stre
     }
 }
 
+void check_result(bool closed, const boost::system::error_code& error)
+{
+    if (closed) {
+        throw boost::system::system_error(asio::error::operation_aborted);
+    }
+    if (error) {
+        throw boost::system::system_error(error);
+    }
+}
+
 } // namespace market_maker::network::detail

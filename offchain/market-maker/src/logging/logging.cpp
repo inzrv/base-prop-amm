@@ -36,7 +36,7 @@ std::shared_ptr<spdlog::logger> create(const Options& options, std::string name)
     if (options.max_file_size_bytes == 0) {
         throw std::invalid_argument("Logging max_file_size_bytes must be positive");
     }
-    if (options.max_files == 0 || options.max_files > 200000) {
+    if (options.max_files == 0 || options.max_files > max_archives) {
         throw std::invalid_argument("Logging max_files must be between 1 and 200000");
     }
     if (options.file && (options.file->empty() ||

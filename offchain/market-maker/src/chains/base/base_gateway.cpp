@@ -1,6 +1,5 @@
 #include "base_gateway.hpp"
 #include "detail/messages.hpp"
-#include "gateways/detail/ws_failure.hpp"
 #include "evm/encoding.hpp"
 
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -20,14 +19,6 @@ namespace market_maker::chains::base {
 namespace {
 
 namespace asio = boost::asio;
-using gateways::ConnectionEvent;
-using gateways::GatewayState;
-
-using gateways::detail::Disconnection;
-using gateways::detail::peer_closed;
-using gateways::detail::protocol_failure;
-using gateways::detail::transport_failure;
-
 namespace json = boost::json;
 
 std::string text(const json::value& value)
@@ -38,58 +29,43 @@ std::string text(const json::value& value)
     return std::string(value.as_string());
 }
 
-const json::value& field(const json::object& object, const char* name)
-{
-    const auto* value = object.if_contains(name);
-    if (!value) {
-        throw std::runtime_error("Missing Base RPC field: " + std::string(name));
-    }
-    return *value;
-}
-
 } // namespace
 
 BaseGateway::BaseGateway(network::Endpoint http_endpoint, network::Endpoint ws_endpoint,
                          EventHandler on_event, BaseGatewayOptions options)
-    : options_(options), on_event_(std::move(on_event)),
-      http_(std::move(http_endpoint), options_.http_options),
-      ws_(std::move(ws_endpoint), options_.ws_options)
+    : on_event_(std::move(on_event)), http_(std::move(http_endpoint), options.http_options),
+      feed_(std::move(ws_endpoint), options.ws_options, options.reconnect),
+      subscribe_timeout_(options.subscribe_timeout)
 {
     if (!on_event_) {
         throw std::invalid_argument("Base gateway event handler must be set");
     }
-    gateways::validate_reconnect_options(options_.reconnect);
-    if (options_.subscribe_timeout.count() <= 0) {
+    if (subscribe_timeout_.count() <= 0) {
         throw std::invalid_argument("Base subscription timeout must be positive");
     }
 }
 
 asio::awaitable<void> BaseGateway::connect() &
 {
-    return http_.connect();
+    reopen_http_ = false;
+    co_await http_.connect();
 }
 
-void BaseGateway::emit_state(GatewayState state)
-{
-    on_event_(ConnectionEvent{state, {}, {}});
-}
-
-asio::awaitable<std::optional<std::string>> BaseGateway::subscribe()
+asio::awaitable<bool> BaseGateway::subscribe(network::WsClient& ws)
 {
     const auto executor = co_await asio::this_coro::executor;
-    auto& deadline = subscription_timer_.emplace(executor);
+    asio::steady_timer deadline(executor, subscribe_timeout_);
     asio::steady_timer completion(executor, asio::steady_timer::time_point::max());
     bool active = true;
     bool finished = false;
     bool timed_out = false;
     boost::system::error_code deadline_error;
-    deadline.expires_after(options_.subscribe_timeout);
     deadline.async_wait([&](boost::system::error_code error) {
         deadline_error = error;
         finished = true;
         if (!error && active) {
             timed_out = true;
-            ws_.close();
+            ws.close();
         }
         completion.cancel();
     });
@@ -97,8 +73,8 @@ asio::awaitable<std::optional<std::string>> BaseGateway::subscribe()
     std::optional<std::string> subscription;
     std::exception_ptr failure;
     try {
-        co_await ws_.send(detail::subscription_request());
-        auto message = co_await ws_.receive();
+        co_await ws.send(detail::subscription_request());
+        auto message = co_await ws.receive();
         if (message) {
             if (message->binary) {
                 throw std::runtime_error("Base subscription response must be text");
@@ -121,7 +97,6 @@ asio::awaitable<std::optional<std::string>> BaseGateway::subscribe()
             asio::cancellation_slot{}, asio::redirect_error(asio::use_awaitable, ignored)));
         co_await asio::this_coro::throw_if_cancelled(throw_if_cancelled);
     }
-    subscription_timer_.reset();
     if (timed_out) {
         throw boost::system::system_error(asio::error::timed_out);
     }
@@ -131,111 +106,28 @@ asio::awaitable<std::optional<std::string>> BaseGateway::subscribe()
     if (failure) {
         std::rethrow_exception(failure);
     }
-    co_return subscription;
+    if (!subscription) {
+        co_return false;
+    }
+    subscription_id_ = std::move(*subscription);
+    co_return true;
 }
 
 asio::awaitable<void> BaseGateway::run() &
 {
-    if (state_ != State::idle) {
-        throw std::logic_error("Base gateway already has an active run");
-    }
-    state_ = State::running;
-    try {
-        auto& retry_timer = retry_timer_.emplace(co_await asio::this_coro::executor);
-        auto delay = options_.reconnect.initial_delay;
-        while (state_ == State::running) {
-            emit_state(GatewayState::connecting);
-            if (state_ == State::stopping) {
-                break;
-            }
-
-            std::optional<Disconnection> disconnected;
-            std::optional<std::string> subscription;
+    return feed_.run(
+        std::ref(on_event_),
+        [this](std::string_view payload) -> std::optional<gateways::detail::Disconnection> {
+            evm::BlockHeader header;
             try {
-                co_await ws_.connect();
-                if (state_ == State::running) {
-                    subscription = co_await subscribe();
-                    if (!subscription) {
-                        disconnected = peer_closed(ws_.close_reason());
-                    }
-                }
-            } catch (const boost::system::system_error& error) {
-                disconnected = transport_failure(error, std::current_exception());
+                header = detail::parse_block_notification(payload, subscription_id_);
             } catch (const std::runtime_error& error) {
-                disconnected = protocol_failure(error, std::current_exception());
+                return gateways::detail::protocol_failure(error, std::current_exception());
             }
-            if (state_ == State::stopping) {
-                break;
-            }
-
-            if (!disconnected) {
-                if (!subscription) {
-                    throw std::logic_error("Base subscription ended without a result");
-                }
-                emit_state(GatewayState::connected);
-                while (state_ == State::running) {
-                    std::optional<network::WsMessage> message;
-                    try {
-                        message = co_await ws_.receive();
-                    } catch (const boost::system::system_error& error) {
-                        disconnected = transport_failure(error, std::current_exception());
-                        break;
-                    }
-                    if (state_ == State::stopping) {
-                        break;
-                    }
-                    if (!message) {
-                        disconnected = peer_closed(ws_.close_reason());
-                        break;
-                    }
-                    evm::BlockHeader header;
-                    try {
-                        if (message->binary) {
-                            throw std::runtime_error("Base block notification must be text");
-                        }
-                        header = detail::parse_block_notification(message->payload, *subscription);
-                    } catch (const std::runtime_error& error) {
-                        disconnected = protocol_failure(error, std::current_exception());
-                        break;
-                    }
-                    // Callback exceptions must not be retried as transport failures.
-                    on_event_(std::move(header));
-                    delay = options_.reconnect.initial_delay;
-                }
-            }
-
-            if (state_ == State::stopping) {
-                break;
-            }
-            ws_.close();
-            if (!disconnected) {
-                throw std::logic_error("Base connection ended without a reason");
-            }
-            on_event_(std::move(disconnected->event));
-            if (state_ == State::stopping) {
-                break;
-            }
-            if (disconnected->fatal_error) {
-                std::rethrow_exception(disconnected->fatal_error);
-            }
-
-            retry_timer.expires_after(delay);
-            boost::system::error_code error;
-            co_await retry_timer.async_wait(asio::redirect_error(asio::use_awaitable, error));
-            if (state_ == State::stopping) {
-                break;
-            }
-            if (error) {
-                throw boost::system::system_error(error);
-            }
-            delay = gateways::next_delay(delay, options_.reconnect.max_delay);
-        }
-        emit_state(GatewayState::stopped);
-    } catch (...) {
-        reset();
-        throw;
-    }
-    reset();
+            on_event_(std::move(header));
+            return std::nullopt;
+        },
+        [this](network::WsClient& ws) { return subscribe(ws); });
 }
 
 asio::awaitable<boost::json::value> BaseGateway::rpc(std::string method, boost::json::array params)
@@ -248,11 +140,18 @@ asio::awaitable<boost::json::value> BaseGateway::rpc(std::string method, boost::
     request.headers.set(boost::beast::http::field::content_type, "application/json");
     request.body = json::serialize(json::object{
         {"jsonrpc", "2.0"}, {"id", id}, {"method", method}, {"params", std::move(params)}});
+    // Only reconnect between complete calls. Replaying a failed submission
+    // could duplicate an operation already accepted by the node.
+    if (reopen_http_) {
+        co_await connect();
+    }
     const auto response = co_await http_.request(std::move(request));
     if (response.status < 200 || response.status >= 300) {
         throw std::runtime_error("Base RPC HTTP status " + std::to_string(response.status));
     }
-    co_return detail::parse_rpc_response(response.body, id);
+    auto result = detail::parse_rpc_response(response.body, id);
+    reopen_http_ = !http_.is_connected();
+    co_return result;
 }
 
 asio::awaitable<evm::ChainId> BaseGateway::chain_id() &
@@ -270,10 +169,10 @@ asio::awaitable<std::uint64_t> BaseGateway::block_timestamp(evm::Hash hash) &
         throw std::runtime_error("Expected a Base block object for " + hash);
     }
     const auto& block = result.as_object();
-    if (evm::normalize_hash(text(field(block, "hash"))) != hash) {
+    if (detail::hash_field(block, "hash") != hash) {
         throw std::runtime_error("Base block hash does not match the requested hash");
     }
-    co_return evm::parse_quantity_u64(text(field(block, "timestamp")));
+    co_return detail::quantity_field(block, "timestamp");
 }
 
 asio::awaitable<evm::Nonce> BaseGateway::get_transaction_count(evm::Address address,
@@ -321,43 +220,25 @@ BaseGateway::get_transaction_receipt(evm::Hash transaction_hash) &
         throw std::runtime_error("Base receipt must be an object or null");
     }
     const auto& receipt = result.as_object();
-    const auto hash = evm::normalize_hash(text(field(receipt, "transactionHash")));
-    const auto status = evm::parse_quantity_u64(text(field(receipt, "status")));
+    const auto hash = detail::hash_field(receipt, "transactionHash");
+    const auto status = detail::quantity_field(receipt, "status");
     if (hash != transaction_hash || status > 1) {
         throw std::runtime_error("Base receipt has unexpected transaction hash or status");
     }
-    co_return evm::TransactionReceipt{hash, evm::normalize_hash(text(field(receipt, "blockHash"))),
-                                      evm::parse_quantity_u64(text(field(receipt, "blockNumber"))),
-                                      status == 1};
+    co_return evm::TransactionReceipt{hash, detail::hash_field(receipt, "blockHash"),
+                                      detail::quantity_field(receipt, "blockNumber"), status == 1};
 }
 
 void BaseGateway::stop()
 {
+    reopen_http_ = false;
     http_.close();
-    if (state_ == State::idle) {
-        return;
-    }
-    state_ = State::stopping;
-    ws_.close();
-    if (retry_timer_) {
-        retry_timer_->cancel();
-    }
-    if (subscription_timer_) {
-        subscription_timer_->cancel();
-    }
+    feed_.stop();
 }
 
 bool BaseGateway::is_running() const noexcept
 {
-    return state_ != State::idle;
-}
-
-void BaseGateway::reset()
-{
-    ws_.close();
-    retry_timer_.reset();
-    subscription_timer_.reset();
-    state_ = State::idle;
+    return feed_.is_running();
 }
 
 bool BaseGateway::is_connected() const noexcept

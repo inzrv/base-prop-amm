@@ -4,11 +4,10 @@
 
 #include "chains/base/base_gateway.hpp"
 #include "evm/types.hpp"
-#include "evm/transaction.hpp"
 #include "exchanges/binance/binance_gateway.hpp"
 #include "logging/logging.hpp"
 #include "market_data/events.hpp"
-#include "publication/types.hpp"
+#include "publication/publisher.hpp"
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/signal_set.hpp>
@@ -41,7 +40,7 @@ public:
     // Inspect only on the application executor or after run() returns.
     const std::optional<market_data::QuoteUpdate>& latest_quote() const noexcept;
     const std::optional<evm::BlockHeader>& latest_block() const noexcept;
-    const std::optional<publication::PendingPublication>& pending_publication() const noexcept;
+    const publication::PendingPublication* pending_publication() const noexcept;
 
 private:
     enum class State { created, running, stopping, finished };
@@ -58,34 +57,9 @@ private:
         std::optional<evm::BlockHeader> latest_block;
     };
 
-    struct PublicationComponents {
-        std::optional<evm::Address> account_address;
-        std::optional<publication::Options> options;
-        std::unique_ptr<evm::TransactionSigner> signer;
-        bool verified = false;
-        std::optional<std::uint64_t> last_processed_update;
-        boost::asio::steady_timer wakeup;
-        // Keep only the newest head not yet consumed by the publication coroutine.
-        std::optional<evm::BlockHeader> next_block;
-        // Retain submission history across feed loss and shutdown.
-        std::optional<publication::PendingPublication> pending;
-    };
-
-    boost::asio::awaitable<void> run_binance_gateway();
-    boost::asio::awaitable<void> run_base_gateway();
+    void start();
     boost::asio::awaitable<void> run_publication();
-    boost::asio::awaitable<void> process_publication(evm::BlockHeader block,
-                                                     std::optional<market_data::QuoteUpdate> quote);
-    boost::asio::awaitable<void> verify_publisher(const publication::Options& options);
-    boost::asio::awaitable<std::optional<std::uint64_t>>
-    find_mined_update(const evm::BlockHeader& block,
-                      const publication::PendingPublication& pending);
-    boost::asio::awaitable<void> publish_price(evm::BlockHeader block, evm::Nonce block_nonce,
-                                               const publication::Options& options);
-    boost::asio::awaitable<void> submit_price(const publication::Options& options,
-                                              evm::BlockHeader block, evm::Nonce nonce,
-                                              publication::Fees fees,
-                                              market_data::QuoteUpdate quote);
+    boost::asio::awaitable<void> process_publication(const evm::BlockHeader& block);
     void on_market_event(market_data::MarketDataEvent event);
     void on_base_event(chains::base::BaseEvent event);
     void process_quote(market_data::QuoteUpdate quote);
@@ -101,7 +75,10 @@ private:
     std::shared_ptr<spdlog::logger> logger_;
     BinanceComponents binance_;
     BaseComponents base_;
-    PublicationComponents publication_;
+    std::optional<evm::Address> account_address_;
+    std::optional<publication::Publisher> publisher_;
+    boost::asio::steady_timer wakeup_;
+    bool block_pending_ = false;
     State state_ = State::created;
     std::exception_ptr failure_;
 };

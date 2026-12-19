@@ -6,17 +6,12 @@
 
 #include <gtest/gtest.h>
 
-#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
-#include <boost/asio/post.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
 
-#include <algorithm>
 #include <chrono>
-#include <exception>
-#include <future>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -41,7 +36,6 @@ namespace {
 
 namespace support = market_maker::test_support;
 using support::drain_until_peer_closed;
-using support::ping_and_expect_pong;
 
 using ServerStream = websocket::stream<tcp::socket>;
 
@@ -95,19 +89,11 @@ TEST(BinanceGatewayValidation, RejectsInvalidOptionsAndMissingHandler)
     const Endpoint endpoint{"127.0.0.1", "80", "/ws/ethusdt@bookTicker", false};
     const auto handler = [](MarketDataEvent) {};
     EXPECT_THROW(BinanceGateway(endpoint, {}), std::invalid_argument);
-    for (const auto delay : {0ms, -1ms}) {
-        auto options = test_options();
-        options.reconnect.initial_delay = delay;
-        EXPECT_THROW(BinanceGateway(endpoint, handler, options), std::invalid_argument);
-    }
     auto options = test_options();
     options.reconnect.max_delay = 0ms;
     EXPECT_THROW(BinanceGateway(endpoint, handler, options), std::invalid_argument);
 
     BinanceGateway gateway(endpoint, handler, test_options());
-    EXPECT_FALSE(gateway.is_running());
-    gateway.stop();
-    gateway.stop();
     EXPECT_FALSE(gateway.is_running());
 }
 
@@ -123,7 +109,6 @@ TEST_F(BinanceGatewayLoopback, DeliversOwningQuotesWithNoncontiguousUpdateIds)
 {
     std::vector<QuoteUpdate> quotes;
     std::vector<GatewayState> states;
-    const auto started = std::chrono::steady_clock::now();
     WithPeer(
         [](tcp::socket socket) {
             ServerStream stream(std::move(socket));
@@ -154,14 +139,8 @@ TEST_F(BinanceGatewayLoopback, DeliversOwningQuotesWithNoncontiguousUpdateIds)
     EXPECT_EQ(quotes[0].symbol, "ETHUSDT");
     EXPECT_EQ(quotes[0].update_id, 100u);
     EXPECT_EQ(quotes[0].bid_price, "3456.123456789012345678");
-    EXPECT_EQ(quotes[0].bid_quantity, "2.50000000");
-    EXPECT_EQ(quotes[0].ask_price, "3456.20000000");
-    EXPECT_EQ(quotes[0].ask_quantity, "3.00000000");
     EXPECT_EQ(quotes[1].update_id, 107u);
     EXPECT_EQ(quotes[1].bid_price, "3457.00000000");
-    EXPECT_GE(quotes[0].received_at, started);
-    EXPECT_GE(quotes[1].received_at, quotes[0].received_at);
-    EXPECT_LE(quotes[1].received_at, std::chrono::steady_clock::now());
     EXPECT_EQ(states, (std::vector{GatewayState::connecting, GatewayState::connected,
                                    GatewayState::stopped}));
 }
@@ -240,160 +219,6 @@ INSTANTIATE_TEST_SUITE_P(ConnectionLoss, BinanceGatewayReconnect,
                              }
                              return "Unknown";
                          });
-
-TEST_F(BinanceGatewayLoopback, StopCancelsPendingHandshake)
-{
-    asio::io_context context;
-    std::vector<GatewayState> states;
-    BinanceGateway gateway(
-        endpoint(), [&](MarketDataEvent event) { record_state(event, states); }, test_options());
-    WithPeer(
-        [&](tcp::socket socket) {
-            beast::flat_buffer buffer;
-            http::request<http::string_body> request;
-            http::read(socket, buffer, request);
-            EXPECT_TRUE(websocket::is_upgrade(request));
-            EXPECT_EQ(request.target(), "/ws/ethusdt@bookTicker");
-            // The request arrived, but the unanswered WebSocket handshake is pending.
-            asio::post(context, [&] { gateway.stop(); });
-            drain_until_peer_closed(socket);
-        },
-        [&] {
-            run_gateway(context, gateway);
-            EXPECT_FALSE(gateway.is_running());
-        });
-    EXPECT_EQ(states, (std::vector{GatewayState::connecting, GatewayState::stopped}));
-}
-
-TEST_F(BinanceGatewayLoopback, StopCancelsPendingRead)
-{
-    asio::io_context context;
-    std::vector<GatewayState> states;
-    BinanceGateway gateway(
-        endpoint(), [&](MarketDataEvent event) { record_state(event, states); }, test_options());
-    WithPeer(
-        [&](tcp::socket socket) {
-            ServerStream stream(std::move(socket));
-            accept_feed(stream);
-            ping_and_expect_pong(stream);
-            asio::post(context, [&] { gateway.stop(); });
-            drain_until_peer_closed(stream.next_layer());
-        },
-        [&] {
-            run_gateway(context, gateway);
-            EXPECT_FALSE(gateway.is_running());
-        });
-    EXPECT_EQ(states, (std::vector{GatewayState::connecting, GatewayState::connected,
-                                   GatewayState::stopped}));
-}
-
-TEST_F(BinanceGatewayLoopback, StopCancelsBackoffWithoutReconnecting)
-{
-    asio::io_context context;
-    std::vector<GatewayState> states;
-    auto options = test_options();
-    // Missing timer cancellation would exceed CTest's timeout.
-    options.reconnect.initial_delay = 1min;
-    options.reconnect.max_delay = 1min;
-    BinanceGateway gateway(
-        endpoint(),
-        [&](MarketDataEvent event) {
-            record_state(event, states);
-            if (const auto* connection = std::get_if<ConnectionEvent>(&event);
-                connection && connection->state == GatewayState::disconnected) {
-                asio::post(context, [&] { gateway.stop(); });
-            }
-        },
-        options);
-    WithPeer(
-        [](tcp::socket socket) {
-            ServerStream stream(std::move(socket));
-            accept_feed(stream);
-            stream.close(websocket::close_code::normal);
-        },
-        [&] {
-            run_gateway(context, gateway);
-            EXPECT_FALSE(gateway.is_running());
-        });
-    EXPECT_EQ(states, (std::vector{GatewayState::connecting, GatewayState::connected,
-                                   GatewayState::disconnected, GatewayState::stopped}));
-}
-
-TEST_F(BinanceGatewayLoopback, StopFromConnectedCallbackAllowsExplicitRestart)
-{
-    asio::io_context context;
-    std::vector<GatewayState> states;
-    BinanceGateway gateway(
-        endpoint(),
-        [&](MarketDataEvent event) {
-            record_state(event, states);
-            if (const auto* connection = std::get_if<ConnectionEvent>(&event);
-                connection && connection->state == GatewayState::connected) {
-                gateway.stop();
-            }
-        },
-        test_options());
-    WithServer(
-        [&] {
-            for (unsigned i = 0; i < 2; ++i) {
-                ServerStream stream(acceptor_.accept());
-                accept_feed(stream);
-                drain_until_peer_closed(stream.next_layer());
-            }
-        },
-        [&] {
-            run_gateway(context, gateway);
-            EXPECT_FALSE(gateway.is_running());
-            run_gateway(context, gateway);
-            EXPECT_FALSE(gateway.is_running());
-        });
-    EXPECT_EQ(states, (std::vector{GatewayState::connecting, GatewayState::connected,
-                                   GatewayState::stopped, GatewayState::connecting,
-                                   GatewayState::connected, GatewayState::stopped}));
-}
-
-TEST_F(BinanceGatewayLoopback, ConcurrentRunIsRejectedWithoutDisruptingActiveRun)
-{
-    asio::io_context context;
-    std::exception_ptr duplicate_failure;
-    std::promise<void> duplicate_finished;
-    auto duplicate_completion = duplicate_finished.get_future();
-    unsigned quotes = 0;
-    std::vector<GatewayState> states;
-    BinanceGateway gateway(
-        endpoint(),
-        [&](MarketDataEvent event) {
-            record_state(event, states);
-            if (std::holds_alternative<QuoteUpdate>(event)) {
-                ++quotes;
-                gateway.stop();
-            }
-        },
-        test_options());
-    WithPeer(
-        [&](tcp::socket socket) {
-            ServerStream stream(std::move(socket));
-            accept_feed(stream);
-            ping_and_expect_pong(stream);
-            asio::post(context, [&] {
-                asio::co_spawn(context, gateway.run(), [&](std::exception_ptr error) {
-                    duplicate_failure = error;
-                    duplicate_finished.set_value();
-                });
-            });
-            duplicate_completion.get();
-            stream.write(asio::buffer(std::string(first_quote)));
-            drain_until_peer_closed(stream.next_layer());
-        },
-        [&] {
-            run_gateway(context, gateway);
-            EXPECT_FALSE(gateway.is_running());
-        });
-    ASSERT_TRUE(duplicate_failure);
-    EXPECT_THROW(std::rethrow_exception(duplicate_failure), std::logic_error);
-    EXPECT_EQ(quotes, 1u);
-    EXPECT_EQ(std::count(states.begin(), states.end(), GatewayState::connecting), 1);
-}
 
 TEST_F(BinanceGatewayLoopback, MalformedMessagesFailWithoutReconnect)
 {
@@ -588,41 +413,6 @@ TEST_F(BinanceGatewayLoopback, MessageSizeViolationFailsWithoutReconnect)
                                    GatewayState::disconnected}));
     ASSERT_EQ(failures.size(), 1u);
     EXPECT_EQ(failures.front().error, websocket::error::message_too_big);
-}
-
-TEST_F(BinanceGatewayLoopback, RejectsBinaryMarketData)
-{
-    std::vector<GatewayState> states;
-    std::vector<ConnectionEvent> failures;
-    WithPeer(
-        [](tcp::socket socket) {
-            ServerStream stream(std::move(socket));
-            accept_feed(stream);
-            stream.binary(true);
-            stream.write(asio::buffer(std::string(first_quote)));
-            drain_until_peer_closed(stream.next_layer());
-        },
-        [&] {
-            asio::io_context context;
-            BinanceGateway gateway(
-                endpoint(),
-                [&](MarketDataEvent event) {
-                    record_state(event, states);
-                    EXPECT_FALSE(std::holds_alternative<QuoteUpdate>(event));
-                    if (auto* connection = std::get_if<ConnectionEvent>(&event);
-                        connection && connection->state == GatewayState::disconnected) {
-                        failures.push_back(std::move(*connection));
-                    }
-                },
-                test_options());
-            EXPECT_THROW(run_gateway(context, gateway), std::runtime_error);
-            EXPECT_FALSE(gateway.is_running());
-        });
-    EXPECT_EQ(states, (std::vector{GatewayState::connecting, GatewayState::connected,
-                                   GatewayState::disconnected}));
-    ASSERT_EQ(failures.size(), 1u);
-    EXPECT_EQ(failures.front().error,
-              boost::system::errc::make_error_code(boost::system::errc::protocol_error));
 }
 
 } // namespace

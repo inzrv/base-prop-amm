@@ -1,4 +1,5 @@
 #include "uint256.hpp"
+#include "decimal.hpp"
 
 #include <stdexcept>
 
@@ -6,27 +7,15 @@ namespace market_maker::evm {
 
 Uint256 parse_units(std::string_view text, std::uint8_t decimals)
 {
-    const auto point = text.find('.');
-    if (text.empty() || point == 0 || text.back() == '.') {
+    const auto amount = parse_decimal(text);
+    if (!amount) {
         throw std::invalid_argument("Expected an unsigned decimal amount");
     }
-    const auto fraction = point == text.npos ? 0 : text.size() - point - 1;
-    if (fraction > decimals) {
+    if (amount->scale > decimals) {
         throw std::invalid_argument("Too many fractional digits for token");
     }
-
-    Uint256 value = 0;
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        if (i == point) {
-            continue;
-        }
-        if (text[i] < '0' || text[i] > '9') {
-            throw std::invalid_argument("Expected an unsigned decimal amount");
-        }
-        value *= 10;
-        value += static_cast<unsigned>(text[i] - '0');
-    }
-    for (auto i = fraction; i < decimals; ++i) {
+    auto value = amount->unscaled<Uint256>();
+    for (auto i = amount->scale; i < decimals; ++i) {
         value *= 10;
     }
     return value;

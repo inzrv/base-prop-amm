@@ -50,7 +50,9 @@ The [development environment](../getting-started/development.md) deploys
 on local Anvil.
 
 Inside `dev`, create a configuration for the pool. The example uses a
-10-second lifetime and a 1 WETH limit per quote.
+10-second lifetime and a 1 WETH limit per quote. Set `max_volume_weth`
+as a decimal string with up to 18 fractional digits. The engine converts
+it to wei without rounding.
 
 ```sh
 pool=$(jq -r '.deployedTo' build/anvil/fixed-price-pool.json)

@@ -86,6 +86,8 @@ contract FixedPricePool {
 
     function withdraw(uint256 wethAmount, uint256 usdcAmount) external nonReentrant onlyPublisher {
         if (wethAmount == 0 && usdcAmount == 0) revert InvalidAmount();
+        _checkLiquidity(weth, wethAmount);
+        _checkLiquidity(usdc, usdcAmount);
         emit Withdrawn(wethAmount, usdcAmount);
         if (wethAmount != 0) _pay(weth, wethAmount);
         if (usdcAmount != 0) _pay(usdc, usdcAmount);
@@ -107,7 +109,7 @@ contract FixedPricePool {
 
     function previewBuy(uint128 amount) public view returns (uint256 cost) {
         _checkVolume(amount);
-        if (weth.balanceOf(address(this)) < amount) revert InsufficientLiquidity();
+        _checkLiquidity(weth, amount);
         // Round toward the pool. The product of uint128 and uint64 fits in uint256.
         cost = (uint256(amount) * quote.ask + PRICE_DIVISOR - 1) / PRICE_DIVISOR;
     }
@@ -116,7 +118,7 @@ contract FixedPricePool {
         _checkVolume(amount);
         proceeds = uint256(amount) * quote.bid / PRICE_DIVISOR;
         if (proceeds == 0) revert InvalidAmount();
-        if (usdc.balanceOf(address(this)) < proceeds) revert InsufficientLiquidity();
+        _checkLiquidity(usdc, proceeds);
     }
 
     function buyWeth(uint128 amount, uint256 maxCost, uint64 expectedId)
@@ -153,6 +155,10 @@ contract FixedPricePool {
         if (amount > quote.remainingVolume) revert VolumeExceeded();
     }
 
+    function _checkLiquidity(IPoolToken token, uint256 amount) private view {
+        if (amount != 0 && token.balanceOf(address(this)) < amount) revert InsufficientLiquidity();
+    }
+
     function _collect(IPoolToken token, uint256 amount) private {
         uint256 beforeBalance = token.balanceOf(address(this));
         if (
@@ -162,7 +168,6 @@ contract FixedPricePool {
     }
 
     function _pay(IPoolToken token, uint256 amount) private {
-        if (token.balanceOf(address(this)) < amount) revert InsufficientLiquidity();
         uint256 beforeBalance = token.balanceOf(msg.sender);
         if (
             !token.transfer(msg.sender, amount)

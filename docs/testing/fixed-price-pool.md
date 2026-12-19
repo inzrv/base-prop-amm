@@ -18,5 +18,5 @@ trades against the engine's signed ETH/USDC quotes.
 | 103 | The engine publishes a fresh quote at the next nonce without restarting. |
 
 The test checks both accounts' balances and remaining volume after each trade.
-Inspect `quotes`, `swaps` and `expired_submission` in the run's `result.json`.
+Inspect `attempts`, `transactions`, `swaps` and `expired_submission` in the run's `result.json`.
 See [test options and results](overview.md#options-and-results) for artifact paths.

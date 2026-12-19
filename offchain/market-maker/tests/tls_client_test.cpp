@@ -23,10 +23,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
-#include <functional>
-#include <memory>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -38,7 +35,6 @@ namespace http = beast::http;
 namespace ssl = asio::ssl;
 namespace websocket = beast::websocket;
 using asio::ip::tcp;
-using market_maker::network::Endpoint;
 using market_maker::network::HttpClient;
 using market_maker::network::HttpClientOptions;
 using market_maker::network::HttpRequest;
@@ -50,6 +46,7 @@ namespace {
 
 namespace support = market_maker::test_support;
 using support::drain_until_peer_closed;
+using support::operation_error;
 using support::run_operation;
 
 std::string fixture_path(const char* name)
@@ -86,17 +83,6 @@ private:
     std::optional<std::string> previous_;
 };
 
-beast::error_code operation_error(const std::function<void()>& operation)
-{
-    try {
-        operation();
-        ADD_FAILURE() << "Operation unexpectedly succeeded";
-    } catch (const boost::system::system_error& error) {
-        return error.code();
-    }
-    return {};
-}
-
 void read_client_hello(tcp::socket& socket)
 {
     // Receiving ClientHello proves TCP connected and TLS handshake is pending.
@@ -118,13 +104,12 @@ void close_without_tls_shutdown(tcp::socket& socket)
 }
 
 struct HttpProtocol {
-    static std::unique_ptr<HttpClient> make_client(const std::string& port,
-                                                   std::chrono::milliseconds timeout = 2s)
+    static HttpClient make_client(const std::string& port, std::chrono::milliseconds timeout = 2s)
     {
         HttpClientOptions options;
         options.connect_timeout = timeout;
         options.request_timeout = 2s;
-        return std::make_unique<HttpClient>(Endpoint{"127.0.0.1", port, "/", true}, options);
+        return HttpClient({"127.0.0.1", port, "/", true}, options);
     }
 
     static void serve(tcp::socket socket, ssl::context& context, bool truncate)
@@ -157,13 +142,12 @@ struct HttpProtocol {
 };
 
 struct WsProtocol {
-    static std::unique_ptr<WsClient> make_client(const std::string& port,
-                                                 std::chrono::milliseconds timeout = 2s)
+    static WsClient make_client(const std::string& port, std::chrono::milliseconds timeout = 2s)
     {
         WsClientOptions options;
         options.connect_timeout = timeout;
         options.idle_timeout = 2s;
-        return std::make_unique<WsClient>(Endpoint{"127.0.0.1", port, "/", true}, options);
+        return WsClient({"127.0.0.1", port, "/", true}, options);
     }
 
     static void serve(tcp::socket socket, ssl::context& context, bool truncate)
@@ -225,11 +209,11 @@ protected:
                 asio::io_context context;
                 auto client = Protocol::make_client(port_);
                 const auto error =
-                    operation_error([&] { run_operation(context, client->connect()); });
+                    operation_error([&] { run_operation(context, client.connect()); });
                 EXPECT_EQ(error.category(), asio::error::get_ssl_category());
                 EXPECT_EQ(ERR_GET_REASON(static_cast<unsigned long>(error.value())),
                           SSL_R_CERTIFICATE_VERIFY_FAILED);
-                EXPECT_FALSE(client->is_connected());
+                EXPECT_FALSE(client.is_connected());
             });
     }
 
@@ -247,11 +231,11 @@ TYPED_TEST(TlsClientLoopback, ExchangesDataWithTrustedCertificate)
         [&] {
             asio::io_context context;
             auto client = TypeParam::make_client(this->port_);
-            run_operation(context, client->connect());
-            EXPECT_TRUE(client->is_connected());
-            TypeParam::exchange(*client, context);
-            EXPECT_TRUE(client->is_connected());
-            client->close();
+            run_operation(context, client.connect());
+            EXPECT_TRUE(client.is_connected());
+            TypeParam::exchange(client, context);
+            EXPECT_TRUE(client.is_connected());
+            client.close();
         });
 }
 
@@ -277,9 +261,9 @@ TYPED_TEST(TlsClientLoopback, TimesOutDuringTlsHandshake)
         [&] {
             asio::io_context context;
             auto client = TypeParam::make_client(this->port_, 1s);
-            const auto error = operation_error([&] { run_operation(context, client->connect()); });
+            const auto error = operation_error([&] { run_operation(context, client.connect()); });
             EXPECT_EQ(error, beast::error::timeout);
-            EXPECT_FALSE(client->is_connected());
+            EXPECT_FALSE(client.is_connected());
         });
 }
 
@@ -290,20 +274,20 @@ TYPED_TEST(TlsClientLoopback, CancelsTlsHandshakeAndAllowsReconnect)
     this->WithPeer(
         [&](tcp::socket socket) {
             read_client_hello(socket);
-            asio::post(context, [&] { client->close(); });
+            asio::post(context, [&] { client.close(); });
             drain_until_peer_closed(socket);
         },
         [&] {
-            const auto error = operation_error([&] { run_operation(context, client->connect()); });
+            const auto error = operation_error([&] { run_operation(context, client.connect()); });
             EXPECT_EQ(error, asio::error::operation_aborted);
-            EXPECT_FALSE(client->is_connected());
+            EXPECT_FALSE(client.is_connected());
         });
     this->WithPeer(
         [&](tcp::socket socket) { TypeParam::serve(std::move(socket), this->tls_context_, false); },
         [&] {
-            run_operation(context, client->connect());
-            TypeParam::exchange(*client, context);
-            client->close();
+            run_operation(context, client.connect());
+            TypeParam::exchange(client, context);
+            client.close();
         });
 }
 
@@ -314,10 +298,10 @@ TYPED_TEST(TlsClientLoopback, RejectsTruncatedTlsMessage)
         [&] {
             asio::io_context context;
             auto client = TypeParam::make_client(this->port_);
-            run_operation(context, client->connect());
-            const auto error = operation_error([&] { TypeParam::exchange(*client, context); });
+            run_operation(context, client.connect());
+            const auto error = operation_error([&] { TypeParam::exchange(client, context); });
             EXPECT_EQ(error, ssl::error::stream_truncated);
-            EXPECT_FALSE(client->is_connected());
+            EXPECT_FALSE(client.is_connected());
         });
 }
 

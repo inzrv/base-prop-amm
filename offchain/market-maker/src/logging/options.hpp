@@ -8,6 +8,8 @@
 
 namespace market_maker::logging {
 
+inline constexpr std::size_t max_archives = 200'000;
+
 struct Options {
     spdlog::level::level_enum level = spdlog::level::info;
     bool console = true;

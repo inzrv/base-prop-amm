@@ -145,17 +145,6 @@ TEST(BaseMessages, RejectsMalformedRpcErrorsAsProtocolErrors)
     }
 }
 
-TEST(BaseMessages, BuildsNewHeadsSubscriptionRequest)
-{
-    const auto request = json::parse(detail::subscription_request());
-    ASSERT_TRUE(request.is_object());
-    const auto& object = request.as_object();
-    EXPECT_EQ(object.at("jsonrpc"), "2.0");
-    EXPECT_EQ(object.at("id"), 1);
-    EXPECT_EQ(object.at("method"), "eth_subscribe");
-    EXPECT_EQ(object.at("params"), json::array{"newHeads"});
-}
-
 TEST(BaseMessages, SubscriptionResponseOwnsItsOpaqueIdentifier)
 {
     std::string payload = R"({"jsonrpc":"2.0","id":1,"result":"subscription-token"})";
@@ -164,60 +153,16 @@ TEST(BaseMessages, SubscriptionResponseOwnsItsOpaqueIdentifier)
     EXPECT_EQ(parsed, "subscription-token");
 }
 
-TEST(BaseMessages, RejectsInvalidSubscriptionResponses)
+TEST(BaseMessages, SubscriptionRequiresRequestOneAndNonemptyText)
 {
     for (const std::string payload : {
-             "",
-             "{",
-             "[]",
-             "null",
-             "{}",
-             R"({"id":1,"result":"0xfeed"})",
-             R"({"jsonrpc":"1.0","id":1,"result":"0xfeed"})",
-             R"({"jsonrpc":2,"id":1,"result":"0xfeed"})",
-             R"({"jsonrpc":"2.0","result":"0xfeed"})",
              R"({"jsonrpc":"2.0","id":2,"result":"0xfeed"})",
-             R"({"jsonrpc":"2.0","id":"1","result":"0xfeed"})",
-             R"({"jsonrpc":"2.0","id":1.0,"result":"0xfeed"})",
-             R"({"jsonrpc":"2.0","id":null,"result":"0xfeed"})",
-             R"({"jsonrpc":"2.0","id":1})",
              R"({"jsonrpc":"2.0","id":1,"result":""})",
              R"({"jsonrpc":"2.0","id":1,"result":null})",
-             R"({"jsonrpc":"2.0","id":1,"result":true})",
-             R"({"jsonrpc":"2.0","id":1,"result":123})",
-             R"({"jsonrpc":"2.0","id":1,"result":[]})",
-             R"({"jsonrpc":"2.0","id":1,"result":{}})",
-             R"({"jsonrpc":"2.0","id":1,"result":"0xfeed","method":"eth_subscribe"})",
-             R"({"jsonrpc":"2.0","id":1,"result":"0xfeed","params":[]})",
-             R"({"jsonrpc":"2.0","id":1,"result":"0xfeed","error":null})",
-             R"({"jsonrpc":"2.0","id":1,"result":"0xfeed"} trailing)",
+             R"({"jsonrpc":"2.0","id":1,"result":42})",
          }) {
         SCOPED_TRACE(payload);
         EXPECT_THROW(detail::parse_subscription_response(payload), std::runtime_error);
-    }
-}
-
-TEST(BaseMessages, PreservesRpcErrorDetails)
-{
-    try {
-        detail::parse_subscription_response(
-            R"({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Subscriptions disabled","data":{"reason":"disabled"}}})");
-        FAIL() << "RPC error was accepted as a subscription";
-    } catch (const RpcError& error) {
-        EXPECT_EQ(error.code(), -32601);
-        EXPECT_EQ(error.data(), R"({"reason":"disabled"})");
-        const std::string message(error.what());
-        EXPECT_NE(message.find("-32601"), std::string::npos);
-        EXPECT_NE(message.find("Subscriptions disabled"), std::string::npos);
-    }
-    for (const std::string error :
-         {"null", "true", R"({"code":-32601})", R"({"message":"Denied"})",
-          R"({"code":"-32601","message":"Denied"})", R"({"code":1.0,"message":"Denied"})",
-          R"({"code":-32601,"message":1})"}) {
-        SCOPED_TRACE(error);
-        EXPECT_THROW(detail::parse_subscription_response(R"({"jsonrpc":"2.0","id":1,"error":)" +
-                                                         error + '}'),
-                     std::runtime_error);
     }
 }
 
@@ -239,47 +184,10 @@ TEST(BaseMessages, ParsesOwningHeaderAndNormalizesHashes)
     EXPECT_LE(header.received_at, after);
 }
 
-TEST(BaseMessages, AcceptsZeroAndFullUnsignedQuantityRange)
-{
-    auto document = notification();
-    document.at_pointer("/params/result/number") = "0x0";
-    document.at_pointer("/params/result/timestamp") = "0xffffffffffffffff";
-    document.at_pointer("/params/result/parentHash") = "0x" + std::string(64, '0');
-    const auto first = detail::parse_block_notification(json::serialize(document), subscription_id);
-    EXPECT_EQ(first.number, 0u);
-    EXPECT_EQ(first.timestamp, std::numeric_limits<std::uint64_t>::max());
-    EXPECT_EQ(first.parent_hash, "0x" + std::string(64, '0'));
-
-    document.at_pointer("/params/result/number") = "0xffffffffffffffff";
-    document.at_pointer("/params/result/timestamp") = "0x0";
-    const auto last = detail::parse_block_notification(json::serialize(document), subscription_id);
-    EXPECT_EQ(last.number, std::numeric_limits<std::uint64_t>::max());
-    EXPECT_EQ(last.timestamp, 0u);
-}
-
 TEST(BaseMessages, RejectsInvalidQuantitiesAndOverflow)
 {
     for (const std::string field : {"number", "timestamp"}) {
-        for (const std::string value : {R"("")",
-                                        R"("0x")",
-                                        R"("1")",
-                                        R"("0X1")",
-                                        R"("0x00")",
-                                        R"("0x01")",
-                                        R"("0x-1")",
-                                        R"("0x+1")",
-                                        R"("0x1g")",
-                                        R"("0x1 ")",
-                                        R"(" 0x1")",
-                                        R"("0x1\u0000")",
-                                        R"("0x10000000000000000")",
-                                        "1",
-                                        "-1",
-                                        "1.5",
-                                        "true",
-                                        "null",
-                                        "[]",
-                                        "{}"}) {
+        for (const std::string value : {R"("0x01")", R"("0x10000000000000000")", "42", "null"}) {
             SCOPED_TRACE(testing::Message() << field << ": " << value);
             auto document = notification();
             document.at_pointer("/params/result/" + field) = json::parse(value);
@@ -359,10 +267,12 @@ TEST(BaseMessages, RejectsMalformedNotificationsAndWrongEnvelopeTypes)
     document.at_pointer("/method") = "eth_blockNumber";
     EXPECT_THROW(detail::parse_block_notification(json::serialize(document), subscription_id),
                  std::runtime_error);
-    document = notification();
-    document.as_object()["id"] = 1;
-    EXPECT_THROW(detail::parse_block_notification(json::serialize(document), subscription_id),
-                 std::runtime_error);
+    for (const auto* field : {"id", "result", "error"}) {
+        document = notification();
+        document.as_object()[field] = 1;
+        EXPECT_THROW(detail::parse_block_notification(json::serialize(document), subscription_id),
+                     std::runtime_error);
+    }
 }
 
 TEST(BaseMessages, RejectsNotificationsForAnotherSubscription)

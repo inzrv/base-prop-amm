@@ -1,8 +1,8 @@
 #include "messages.hpp"
+#include "decimal.hpp"
 
 #include <boost/json.hpp>
 
-#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -34,15 +34,7 @@ std::string text_field(const json::object& object, const char* field)
 std::string decimal_field(const json::object& object, const char* field)
 {
     auto text = text_field(object, field);
-    const std::string_view value(text);
-    const auto point = value.find('.');
-    const auto is_digits = [](std::string_view part) {
-        return !part.empty() && std::all_of(part.begin(), part.end(), [](unsigned char ch) {
-            return ch >= '0' && ch <= '9';
-        });
-    };
-    if (!is_digits(value.substr(0, point)) ||
-        (point != std::string_view::npos && !is_digits(value.substr(point + 1)))) {
+    if (!parse_decimal(text)) {
         throw std::runtime_error("Binance message field '" + std::string(field) +
                                  "' must be an unsigned decimal string");
     }

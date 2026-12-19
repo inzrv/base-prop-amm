@@ -15,6 +15,7 @@
 #include <bitset>
 #include <optional>
 #include <string>
+#include <variant>
 
 namespace market_maker::network {
 
@@ -75,7 +76,6 @@ private:
         std::bitset<3> pending_;
     };
 
-    void check_result(const boost::system::error_code& error) const;
     void reset_connection();
 
     template <typename Stream>
@@ -88,8 +88,7 @@ private:
     boost::beast::websocket::close_reason close_reason_;
     std::optional<Tcp::resolver> resolver_;
     std::optional<boost::asio::ssl::context> tls_context_;
-    std::optional<PlainStream> plain_stream_;
-    std::optional<TlsStream> tls_stream_;
+    std::variant<std::monostate, PlainStream, TlsStream> stream_;
     boost::beast::flat_buffer receive_buffer_;
 };
 

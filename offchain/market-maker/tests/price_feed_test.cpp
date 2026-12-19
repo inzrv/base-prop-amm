@@ -17,11 +17,15 @@ using market_maker::publication::replacement_fees;
 TEST(ReplacementFees, CompoundsBothFeesAndRoundsEachUpToTheNextWei)
 {
     const auto first = replacement_fees({101, 1}, 124);
-    ASSERT_TRUE(first.has_value());
+    if (!first) {
+        FAIL() << "Expected replacement fees within the cap";
+    }
     EXPECT_EQ(first->max_fee_per_gas, 112u);
     EXPECT_EQ(first->max_priority_fee_per_gas, 2u);
     const auto second = replacement_fees(*first, 124);
-    ASSERT_TRUE(second.has_value());
+    if (!second) {
+        FAIL() << "Expected replacement fees within the cap";
+    }
     EXPECT_EQ(second->max_fee_per_gas, 124u);
     EXPECT_EQ(second->max_priority_fee_per_gas, 3u);
     EXPECT_FALSE(replacement_fees(*first, 123));
@@ -32,7 +36,9 @@ TEST(ReplacementFees, RefusesOverflowWithoutClampingOrWrapping)
     constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
     constexpr auto largest = (maximum / 11) * 10 + (maximum % 11) * 10 / 11;
     const auto fees = replacement_fees({largest, largest}, maximum);
-    ASSERT_TRUE(fees.has_value());
+    if (!fees) {
+        FAIL() << "Expected replacement fees within the cap";
+    }
     EXPECT_EQ(fees->max_fee_per_gas, maximum);
     EXPECT_EQ(fees->max_priority_fee_per_gas, maximum);
     EXPECT_FALSE(replacement_fees({largest + 1, 1}, maximum));
@@ -91,7 +97,7 @@ market_maker::market_data::QuoteUpdate pool_quote()
 TEST(PoolQuote, ReadsLastIdWithoutRestoringConsumedVolume)
 {
     using market_maker::publication::pool_quote_id;
-    const auto tail = std::string(4 * 64, '0');
+    const auto tail = std::string(std::size_t{4} * 64, '0');
     EXPECT_EQ(pool_quote_id("0x" + std::string(64, '0') + tail), 0u);
     EXPECT_EQ(pool_quote_id("0x" + std::string(62, '0') + "2a" + tail), 42u);
     EXPECT_THROW(pool_quote_id("0x" + tail), std::runtime_error);

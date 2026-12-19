@@ -4,12 +4,12 @@
 #include "events.hpp"
 #include "rpc_error.hpp"
 #include "network/http_client.hpp"
-#include "network/ws_client.hpp"
+#include "gateways/detail/ws_feed.hpp"
 
-#include <boost/asio/steady_timer.hpp>
 #include <boost/json/value.hpp>
 #include <boost/json/array.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -31,7 +31,7 @@ public:
 
     // Use one I/O context/thread. Keep the gateway alive until all operations
     // finish, and keep its I/O context alive longer than the gateway.
-    // Connects only the HTTP transport; chain ID verification is not implemented.
+    // Connects only the HTTP transport. The publisher separately verifies chain_id().
     boost::asio::awaitable<void> connect() &;
 
     // Subscribe to newHeads over WebSocket, reconnecting after transport loss.
@@ -46,7 +46,9 @@ public:
     boost::asio::awaitable<void> run() &;
 
     // RPC calls require connect(). Only one HTTP operation may be active.
-    // No automatic reconnect or retry, including after an ambiguous submission failure.
+    // A complete response with Connection: close opens a fresh transport for
+    // the next call. Failed requests are never retried. After stop() or a
+    // transport failure, connect() is required again.
     // JSON-RPC node errors throw RpcError; malformed responses throw std::runtime_error.
     boost::asio::awaitable<evm::ChainId> chain_id() &;
     // Returns the block's Unix timestamp in seconds. A missing block is an error.
@@ -74,20 +76,15 @@ public:
 
 private:
     boost::asio::awaitable<boost::json::value> rpc(std::string method, boost::json::array params);
-    std::uint64_t next_request_id_ = 1;
-    enum class State { idle, running, stopping };
+    boost::asio::awaitable<bool> subscribe(network::WsClient& ws);
 
-    boost::asio::awaitable<std::optional<std::string>> subscribe();
-    void emit_state(gateways::GatewayState state);
-    void reset();
-
-    BaseGatewayOptions options_;
     EventHandler on_event_;
     network::HttpClient http_;
-    network::WsClient ws_;
-    std::optional<boost::asio::steady_timer> retry_timer_;
-    std::optional<boost::asio::steady_timer> subscription_timer_;
-    State state_ = State::idle;
+    gateways::detail::WsFeed feed_;
+    std::chrono::milliseconds subscribe_timeout_;
+    std::string subscription_id_;
+    std::uint64_t next_request_id_ = 1;
+    bool reopen_http_ = false;
 };
 
 } // namespace market_maker::chains::base

@@ -6,5 +6,7 @@ Run from the repository root inside `dev`.
 ./tests/integration/price-replacement/run.sh
 ```
 
-See [Price replacement](../../../docs/testing/price-replacement.md) for the
-scenario where the original transaction wins after a replacement.
+The test deploys the same `LocalPool` as the development container. Anvil
+accepts a replacement, then mines the original. The test verifies both quotes,
+their deadlines and the publisher's next nonce. See the
+[scenario details](../../../docs/testing/price-replacement.md).

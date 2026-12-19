@@ -17,6 +17,7 @@
 
 #include <optional>
 #include <string>
+#include <variant>
 
 namespace market_maker::network {
 
@@ -68,8 +69,6 @@ private:
 
     class State {
     public:
-        // Request preparation may fail before I/O without changing state.
-        void check_can_begin(Operation operation) const;
         void begin(Operation operation);
         void finish(Operation operation) noexcept;
         void close() noexcept;
@@ -85,13 +84,7 @@ private:
         Phase phase_ = Phase::disconnected;
     };
 
-    void check_result(const boost::system::error_code& error) const;
-    void close_transport();
     void reset_connection();
-
-    template <typename Stream>
-    boost::asio::awaitable<void> establish(Stream& stream,
-                                           const Tcp::resolver::results_type& addresses);
 
     template <typename Stream>
     boost::asio::awaitable<HttpResponse>
@@ -102,8 +95,7 @@ private:
     State state_;
     std::optional<Tcp::resolver> resolver_;
     std::optional<boost::asio::ssl::context> tls_context_;
-    std::optional<PlainStream> plain_stream_;
-    std::optional<TlsStream> tls_stream_;
+    std::variant<std::monostate, PlainStream, TlsStream> stream_;
     boost::beast::flat_buffer buffer_;
 };
 

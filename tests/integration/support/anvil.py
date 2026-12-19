@@ -44,7 +44,16 @@ class Rpc:
         except (OSError, ValueError, HTTPException) as error:
             raise RuntimeError(f"{method}: {error}") from error
 
-    def latest(self):
+    def mine(self):
+        self.call("anvil_mine", ["0x1"])
+
+    def nonce(self, address=ADDRESS, block="latest"):
+        raw = self.call("eth_getTransactionCount", [address, block])
+        if not isinstance(raw, str) or not re.fullmatch(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)", raw):
+            raise RuntimeError(f"Invalid nonce quantity: {raw!r}")
+        return int(raw, 16)
+
+    def latest(self, previous=None):
         block = self.call("eth_getBlockByNumber", ["latest", False])
         if (not isinstance(block, dict) or not isinstance(block.get("number"), str)
                 or not re.fullmatch(r"0x[0-9a-fA-F]+", block["number"])
@@ -53,8 +62,14 @@ class Rpc:
                 or not isinstance(block.get("parentHash"), str)
                 or not re.fullmatch(HASH, block["parentHash"])):
             raise RuntimeError(f"Anvil returned an invalid block header: {str(block)[:500]}")
-        return {"number": int(block["number"], 16), "hash": block["hash"].lower(),
-                "parent_hash": block["parentHash"].lower()}
+        header = {
+            "number": int(block["number"], 16), "hash": block["hash"].lower(),
+            "parent_hash": block["parentHash"].lower(), "timestamp": int(block["timestamp"], 16),
+        }
+        if previous and (header["number"] != previous["number"] + 1
+                         or header["parent_hash"] != previous["hash"]):
+            raise RuntimeError("Anvil did not advance by exactly one linked block")
+        return header
 
 
 @contextmanager

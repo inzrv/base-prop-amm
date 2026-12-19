@@ -1,12 +1,34 @@
 #pragma once
 
+#include <utility>
+#include <boost/asio/awaitable.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
 #include <boost/beast/http/read.hpp>
 #include <boost/beast/http/string_body.hpp>
 #include <boost/beast/websocket/stream.hpp>
 
+#include <functional>
+#include <stdexcept>
+
 namespace market_maker::test_support {
+
+// Capture the error of a failing operation, including exceptions from a coroutine.
+boost::system::error_code operation_error(const std::function<void()>& operation);
+void expect_error(const std::function<void()>& operation, boost::system::error_code expected);
+
+// Run on the client's I/O thread before a cancelled operation has resumed.
+template <typename Client>
+boost::asio::awaitable<void> close_and_reject_early_reconnect(Client& client)
+{
+    client.close();
+    try {
+        co_await client.connect();
+    } catch (const std::logic_error&) {
+        co_return;
+    }
+    throw std::runtime_error("Reconnected before the cancelled operation completed");
+}
 
 // Read one request; scenarios that pipeline messages must keep their own buffer.
 template <typename Stream>

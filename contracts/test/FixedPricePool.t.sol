@@ -3,14 +3,7 @@ pragma solidity 0.8.30;
 
 import {FixedPricePool} from "../src/FixedPricePool.sol";
 import {MockToken} from "./MockToken.sol";
-
-interface PoolVm {
-    function expectEmit(bool, bool, bool, bool, address) external;
-    function expectRevert(bytes4) external;
-    function startPrank(address) external;
-    function stopPrank() external;
-    function warp(uint256) external;
-}
+import {vm} from "./Vm.sol";
 
 contract TestUsdc is MockToken {
     enum Behavior {
@@ -38,7 +31,6 @@ contract TestUsdc is MockToken {
 }
 
 contract FixedPricePoolTest {
-    PoolVm private constant vm = PoolVm(address(uint160(uint256(keccak256("hevm cheat code")))));
     address private constant TRADER = address(0xBEEF);
     uint64 private constant BID = 299_850_000_000;
     uint64 private constant ASK = 300_150_000_000;
@@ -46,17 +38,6 @@ contract FixedPricePoolTest {
     MockToken private weth;
     TestUsdc private usdc;
     FixedPricePool private pool;
-
-    event QuoteUpdated(
-        uint64 indexed id, uint64 bid, uint64 ask, uint128 maxVolume, uint64 validUntil
-    );
-    event Swap(
-        uint64 indexed id,
-        address indexed trader,
-        bool buyWeth,
-        uint128 wethAmount,
-        uint256 usdcAmount
-    );
 
     function setUp() public {
         weth = new MockToken(18);
@@ -121,26 +102,28 @@ contract FixedPricePoolTest {
         pool.updateQuote(10, BID, ASK, 1 ether, expiry);
     }
 
-    function testFixedPricesAndOneGrossLimitAcrossBothDirections() public {
+    function testQuoteLimitIsSharedAcrossTradersAndDirections() public {
         vm.expectEmit(true, false, false, true, address(pool));
-        emit QuoteUpdated(10, BID, ASK, 1 ether, expiry);
+        emit FixedPricePool.QuoteUpdated(10, BID, ASK, 1 ether, expiry);
         pool.updateQuote(10, BID, ASK, 1 ether, expiry);
-        vm.startPrank(TRADER);
+
         vm.expectEmit(true, true, false, true, address(pool));
-        emit Swap(10, TRADER, true, 0.25 ether, 750_375_000);
-        require(pool.buyWeth(0.25 ether, 750_375_000, 10) == 750_375_000, "First fill");
-        require(pool.buyWeth(0.25 ether, 750_375_000, 10) == 750_375_000, "Second fill");
+        emit FixedPricePool.Swap(10, TRADER, true, 0.5 ether, 1_500_750_000);
+        vm.prank(TRADER);
+        pool.buyWeth(0.5 ether, 1_500_750_000, 10);
+
+        address other = address(0xCAFE);
+        weth.mint(other, 1 ether);
+        vm.startPrank(other);
+        weth.approve(address(pool), 1 ether);
         vm.expectRevert(FixedPricePool.VolumeExceeded.selector);
         pool.sellWeth(0.5 ether + 1, 0, 10);
         vm.expectEmit(true, true, false, true, address(pool));
-        emit Swap(10, TRADER, false, 0.5 ether, 1_499_250_000);
-        require(pool.sellWeth(0.5 ether, 1_499_250_000, 10) == 1_499_250_000, "Reverse fill");
-        vm.expectRevert(FixedPricePool.VolumeExceeded.selector);
-        pool.previewBuy(1);
+        emit FixedPricePool.Swap(10, other, false, 0.5 ether, 1_499_250_000);
+        pool.sellWeth(0.5 ether, 1_499_250_000, 10);
         vm.stopPrank();
-        require(remaining() == 0, "Round trip must consume the entire limit");
-        require(weth.balanceOf(TRADER) == 1 ether, "WETH round trip");
-        require(usdc.balanceOf(TRADER) == 3_998_500_000, "Trader paid the spread");
+        require(remaining() == 0, "Both traders must consume the same limit");
+        require(weth.balanceOf(address(pool)) == 1 ether, "WETH round trip");
         require(usdc.balanceOf(address(pool)) == 3_001_500_000, "Pool collected the spread");
 
         vm.expectRevert(FixedPricePool.InvalidQuote.selector);
@@ -150,23 +133,6 @@ contract FixedPricePoolTest {
         require(remaining() == 0, "Replay restored volume");
         pool.updateQuote(11, BID, ASK, 0.1 ether, expiry);
         require(remaining() == 0.1 ether, "New quote did not set its own limit");
-    }
-
-    function testVolumeIsSharedByAllTraders() public {
-        pool.updateQuote(10, BID, ASK, 0.5 ether, expiry);
-        vm.startPrank(TRADER);
-        pool.buyWeth(0.3 ether, 901e6, 10);
-        vm.stopPrank();
-
-        address other = address(0xCAFE);
-        weth.mint(other, 1 ether);
-        vm.startPrank(other);
-        weth.approve(address(pool), 1 ether);
-        vm.expectRevert(FixedPricePool.VolumeExceeded.selector);
-        pool.sellWeth(0.2 ether + 1, 0, 10);
-        pool.sellWeth(0.2 ether, 599_700_000, 10);
-        vm.stopPrank();
-        require(remaining() == 0, "Both traders must consume the same limit");
     }
 
     function testNoTradingBeforePublicationOrAtExpiry() public {
@@ -206,6 +172,8 @@ contract FixedPricePoolTest {
 
     function testInventoryCanBindBeforeVolumeLimit() public {
         pool.updateQuote(10, BID, ASK, 1 ether, expiry);
+        vm.expectRevert(FixedPricePool.InsufficientLiquidity.selector);
+        pool.withdraw(1 ether, 3000e6 + 1);
         pool.withdraw(0.9 ether, 2999e6);
         vm.expectRevert(FixedPricePool.InsufficientLiquidity.selector);
         pool.previewBuy(0.1 ether + 1);

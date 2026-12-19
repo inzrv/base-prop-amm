@@ -27,6 +27,8 @@ headers without submitting transactions.
 - While an RPC request is in flight, the engine keeps only the newest block for the next decision.
 - Pending transactions are tracked in memory. Restart recovery, reorg handling
   and confirmation depth are still open.
+- The engine checks receipt status and inclusion. The integration tests also
+  verify contract events. The running engine does not track swaps or gas costs.
 
 See [open decisions](../architecture.md#open-decisions) and
 [experiments and results](experiments.md).
